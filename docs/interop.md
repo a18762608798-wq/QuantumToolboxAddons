@@ -12,11 +12,11 @@
 
 ## 统一位序与相位约定
 
-全链统一采用**右端低位（Right-end LSB）**：
+全链统一采用**物理正序（大端序 / Big-Endian）**：
 
-- `QuKitCore.PauliString("XZ")` 中，最右字符 `'Z'` 对应 qubit `1`（最低位），最左字符 `'X'` 对应 qubit `n`（最高位）。
-- `QuantumToolbox.QuantumObject` 中，`quantum_object(PauliString("XZ"))` 等于 `kron(X, Z)`（`tensor(sigmax(), sigmaz())`），左侧因子为 qubit `n`，右侧因子为 qubit `1`。
-- `ITensorMPS.MPS` 中，`to_mps(tensors, sites)` 将按 qubit `1:n` 排列的 3D 张量向量 `(left, physical, right)` 依次挂到 `sites[1:n]`；在 Julia 列主序下，`vec(Array(contract(psi), sites...))` 的最快变化指标是 qubit `1`，与 `batched_dmrg` 的态向量布局完全一致。
+- `QuKitCore.PauliString("XZ")` 中，最左字符 `'X'` 对应 qubit `1`（最高位），最右字符 `'Z'` 对应 qubit `n`（最低位）。
+- `QuantumToolbox.QuantumObject` 中，`quantum_object(PauliString("XZ"))` 等于 `kron(X, Z)`（`tensor(sigmax(), sigmaz())`），左侧因子为 qubit `1`，右侧因子为 qubit `n`。
+- `ITensorMPS.MPS` 中，`to_mps(tensors, sites)` 将按 qubit `1:n` 排列的 3D 张量向量 `(left, physical, right)` 依次挂到 `sites[1:n]`；在 Julia 列主序下，`vec(Array(contract(psi), reverse(sites)...))` 的最慢变化指标是 qubit `1`（最高位）、最快变化指标是 qubit `n`（最低位），与正序 `kron` 布局完全一致。
 - `ITensorMPS.MPO` 中，`to_mpo(h, sites)` 将 qubit `1` 映射到 `sites[1]`，物理指标约定为 `(s_i', s_i)`（输出/bra 带撇，输入/ket 不带撇）。
 - 泡利矩阵相位固定为 $I=\begin{pmatrix}1&0\\0&1\end{pmatrix}$、$X=\begin{pmatrix}0&1\\1&0\end{pmatrix}$、$Y=\begin{pmatrix}0&-i\\i&0\end{pmatrix}$、$Z=\begin{pmatrix}1&0\\0&-1\end{pmatrix}$。
 

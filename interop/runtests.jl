@@ -18,8 +18,8 @@ const _REF_PAULIS = Dict{Char,Matrix{ComplexF64}}(
 
 function ref_pauli_matrix(p::PauliString)
     p.nqubits == 0 && return fill(ComplexF64(1), 1, 1)
-    # Right-end LSB: qubit n is the leftmost Kronecker factor, qubit 1 is rightmost.
-    return reduce(kron, [_REF_PAULIS[p[q]] for q in p.nqubits:-1:1])
+    # Big-endian: qubit 1 is the leftmost Kronecker factor, qubit n is rightmost.
+    return reduce(kron, [_REF_PAULIS[p[q]] for q in 1:p.nqubits])
 end
 
 function ref_pauli_sum_matrix(h::PauliSum)
@@ -34,16 +34,18 @@ end
 function ref_contract_mpo(mpo::MPO, sites)
     n = length(mpo)
     T = contract(mpo)
-    arr = Array(T, [sites[i]' for i in 1:n]..., sites...)
+    arr = Array(T, [sites[i]' for i in n:-1:1]..., [sites[i] for i in n:-1:1]...)
     dim = 1 << n
     return reshape(arr, dim, dim)
 end
 
 function ref_dense_mps(tensors)
     state = ones(promote_type(map(eltype, tensors)...), 1, 1)
-    for A in tensors
+    for A in reverse(tensors)
         left, phys, right = size(A)
-        state = reshape(state * reshape(A, left, phys * right), :, right)
+        rphys = size(state, 2)
+        prod = reshape(reshape(A, left * phys, right) * state, left, phys, rphys)
+        state = reshape(permutedims(prod, (1, 3, 2)), left, phys * rphys)
     end
     return vec(state)
 end
@@ -71,18 +73,18 @@ function build_tfim_pauli_sum(n::Int; J=1.0, g=0.7)
     coeffs = ComplexF64[]
     chars = fill('I', n)
     for i in 1:(n - 1)
-        chars[n - i + 1] = 'Z'
-        chars[n - i] = 'Z'
+        chars[i] = 'Z'
+        chars[i + 1] = 'Z'
         push!(terms, PauliString(String(chars)))
         push!(coeffs, ComplexF64(J))
-        chars[n - i + 1] = 'I'
-        chars[n - i] = 'I'
+        chars[i] = 'I'
+        chars[i + 1] = 'I'
     end
     for i in 1:n
-        chars[n - i + 1] = 'X'
+        chars[i] = 'X'
         push!(terms, PauliString(String(chars)))
         push!(coeffs, ComplexF64(g))
-        chars[n - i + 1] = 'I'
+        chars[i] = 'I'
     end
     return PauliSum(n, terms, coeffs)
 end
@@ -96,8 +98,8 @@ function build_xxz_pauli_sum(n::Int; s=0.37, delta=-1.2)
         w = isodd(site) ? 1 - s : s
         for (ch, coupling) in (('X', xy), ('Y', xy), ('Z', zz))
             buf = fill('I', n)
-            buf[n - site + 1] = ch
-            buf[n - site] = ch
+            buf[site] = ch
+            buf[site + 1] = ch
             push!(terms, String(buf))
             push!(coeffs, ComplexF64(w * coupling))
         end
@@ -210,13 +212,13 @@ end
     @testset "to_mps (ITensorsExt)" begin
         rng = MersenneTwister(123)
 
-        # Right-end LSB product state: |q2=1, q1=0> -> computational index 1 + 0 + 2*1 = 3
+        # Big-endian product state: |q1=0, q2=1> -> computational index 1 + 1 = 2
         s2 = siteinds("Qubit", 2)
         t_q1 = reshape(ComplexF64[1.0, 0.0], 1, 2, 1)
         t_q2 = reshape(ComplexF64[0.0, 1.0], 1, 2, 1)
         psi_prod = to_mps([t_q1, t_q2], s2)
-        vec_prod = vec(Array(contract(psi_prod), s2...))
-        @test vec_prod ≈ [0.0, 0.0, 1.0, 0.0] atol=1e-15
+        vec_prod = vec(Array(contract(psi_prod), reverse(s2)...))
+        @test vec_prod ≈ [0.0, 1.0, 0.0, 0.0] atol=1e-15
         @test vec_prod ≈ ref_dense_mps([t_q1, t_q2]) atol=1e-15
 
         # Single-site MPS (complex)
@@ -232,7 +234,7 @@ end
         for sites in (siteinds("Qubit", 4), siteinds("S=1/2", 4), [Index(2, "custom=$i") for i in 1:4])
             psi = to_mps(tensors, sites)
             @test linkdims(psi) == [3, 5, 2]
-            @test vec(Array(contract(psi), sites...)) ≈ ref_dense_mps(tensors) atol=1e-12
+            @test vec(Array(contract(psi), reverse(sites)...)) ≈ ref_dense_mps(tensors) atol=1e-12
         end
 
         # View inputs (simulating slice of 4D batched_dmrg tensors)
@@ -240,7 +242,7 @@ end
         views_k = [@view A[:, :, :, 2] for A in batched]
         s4 = siteinds("Qubit", 4)
         psi_v = to_mps(views_k, s4)
-        @test vec(Array(contract(psi_v), s4...)) ≈ ref_dense_mps(views_k) atol=1e-5
+        @test vec(Array(contract(psi_v), reverse(s4)...)) ≈ ref_dense_mps(views_k) atol=1e-5
 
         # Validation
         @test_throws ArgumentError to_mps(Array{Float64,3}[], Index[])

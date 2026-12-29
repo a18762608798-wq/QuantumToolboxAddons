@@ -14,7 +14,7 @@ function ed_dense_xxz(h::XXZChain)
     for j in 1:(h.L - 1)
         w = isodd(j) ? (1.0 - h.s) : h.s
         for (op, c) in ((X, xy), (Y, xy), (Z, zz))
-            factors = [site in (j, j + 1) ? op : I2 for site in h.L:-1:1]
+            factors = [site in (j, j + 1) ? op : I2 for site in 1:h.L]
             H .+= (w * c) .* real.(reduce(kron, factors))
         end
     end
@@ -27,11 +27,11 @@ function ed_dense_tfim(L::Int; J::Real=1.0, field::Real=1.0)
     I2 = Matrix{Float64}(I, 2, 2)
     H = zeros(Float64, 1 << L, 1 << L)
     for j in 1:(L - 1)
-        factors = [site in (j, j + 1) ? X : I2 for site in L:-1:1]
+        factors = [site in (j, j + 1) ? X : I2 for site in 1:L]
         H .-= Float64(J) .* reduce(kron, factors)
     end
     for j in 1:L
-        factors = [site == j ? Z : I2 for site in L:-1:1]
+        factors = [site == j ? Z : I2 for site in 1:L]
         H .-= Float64(field) .* reduce(kron, factors)
     end
     return Symmetric(H)
@@ -58,25 +58,27 @@ end
     end
 
     @testset "SectorMap exact dense equivalence" begin
-        h = XXZChain(8, 0.37; delta=-1.5)
-        H_full = ed_dense_xxz(h)
         rng = Xoshiro(123)
-        for down in (0, 2, 4, 8)
-            sec = spin_sector(h.L, down)
-            idx = Int.(sec.states) .+ 1
-            H_sec = H_full[idx, idx]
-            a = sector_map(h, sec)
-            @test size(a) == (length(sec), length(sec))
-            v = randn(rng, length(sec))
-            @test a * v ≈ H_sec * v atol=1e-12
-            if length(sec) >= 2
-                res = low_energy(h; down, nev=2, rng=Xoshiro(7))
-                vals = eigvals(Symmetric(H_sec))
-                @test res.energies ≈ vals[1:2] atol=1e-10
-                @test all(r -> r < 1e-10, res.residuals)
-            else
-                res = low_energy(h; down, nev=1, rng=Xoshiro(7))
-                @test res.energies[1] ≈ H_sec[1, 1] atol=1e-12
+        for (h, downs) in ((XXZChain(5, 0.23; delta=-1.2), (1, 2)),
+                           (XXZChain(8, 0.37; delta=-1.5), (0, 2, 4, 8)))
+            H_full = ed_dense_xxz(h)
+            for down in downs
+                sec = spin_sector(h.L, down)
+                idx = Int.(sec.states) .+ 1
+                H_sec = H_full[idx, idx]
+                a = sector_map(h, sec)
+                @test size(a) == (length(sec), length(sec))
+                v = randn(rng, length(sec))
+                @test a * v ≈ H_sec * v atol=1e-12
+                if length(sec) >= 2
+                    res = low_energy(h; down, nev=2, rng=Xoshiro(7))
+                    vals = eigvals(Symmetric(H_sec))
+                    @test res.energies ≈ vals[1:2] atol=1e-10
+                    @test all(r -> r < 1e-10, res.residuals)
+                else
+                    res = low_energy(h; down, nev=1, rng=Xoshiro(7))
+                    @test res.energies[1] ≈ H_sec[1, 1] atol=1e-12
+                end
             end
         end
     end

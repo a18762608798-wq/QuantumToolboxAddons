@@ -81,6 +81,8 @@ function _infer_nqubits(dimensions, mat_dim::Int)
     end
 end
 
+@inline _reverse_bits(mask::UInt64, n::Int) = n == 0 ? UInt64(0) : (bitreverse(mask) >>> (64 - n))
+
 function _validate_max_qubits(max_qubits::Int)
     (0 <= max_qubits <= 62) || throw(ArgumentError(
         "max_qubits must be in 0:62, got $max_qubits",
@@ -125,8 +127,8 @@ end
     quantum_object(h::QuKitCore.PauliSum; max_qubits::Int=12)
 
 Convert a `QuKitCore.PauliSum` into a `QuantumToolbox.QuantumObject` operator using
-right-end LSB qubit ordering (qubit `1` is the rightmost Kronecker factor / least
-significant bit; qubit `n` is the leftmost factor).
+big-endian qubit ordering (qubit `1` is the leftmost Kronecker factor / most
+significant bit; qubit `n` is the rightmost factor).
 
 Throws `ArgumentError` if `h.nqubits > max_qubits` to prevent accidental exponential
 allocation.
@@ -162,8 +164,8 @@ function QuantumToolboxAddons.quantum_object(
     grouped = Dict{UInt64,Vector{Tuple{UInt64,T}}}()
     for (p, c) in h
         iszero(c) && continue
-        x = p.xmask[1]
-        z = p.zmask[1]
+        x = _reverse_bits(p.xmask[1], n)
+        z = _reverse_bits(p.zmask[1], n)
         bucket = get!(grouped, x) do
             Tuple{UInt64,T}[]
         end
@@ -213,7 +215,7 @@ end
     pauli_sum(obj::QuantumToolbox.QuantumObject; atol::Real=1e-12, max_qubits::Int=8)
 
 Decompose a qubit `QuantumToolbox.QuantumObject` operator into a `QuKitCore.PauliSum`
-using right-end LSB qubit ordering. Terms with `abs(coeff) <= atol` are dropped.
+using big-endian qubit ordering (qubit `1` is the leftmost factor). Terms with `abs(coeff) <= atol` are dropped.
 
 Because a general `n`-qubit operator can contain up to `4^n` Pauli terms, `n > max_qubits`
 throws `ArgumentError` unless raised explicitly. Uses an in-place per-`xmask` fast
@@ -281,7 +283,7 @@ function QuantumToolboxAddons.pauli_sum(
                 zu = UInt64(z)
                 c = buf[z + 1] * inv_dim * _phase_neg_i(T, count_ones(x & zu))
                 if abs(c) > atol
-                    push!(terms, QuKitCore.PauliString{1}(n, (x,), (zu,)))
+                    push!(terms, QuKitCore.PauliString{1}(n, (_reverse_bits(x, n),), (_reverse_bits(zu, n),)))
                     push!(coeffs, c)
                 end
             end
@@ -299,7 +301,7 @@ function QuantumToolboxAddons.pauli_sum(
             @inbounds for z in 0:(dim - 1)
                 c = buf[z + 1] * inv_dim
                 if abs(c) > atol
-                    push!(terms, QuKitCore.PauliString{1}(n, (x,), (UInt64(z),)))
+                    push!(terms, QuKitCore.PauliString{1}(n, (x,), (_reverse_bits(UInt64(z), n),)))
                     push!(coeffs, c)
                 end
             end
@@ -318,7 +320,7 @@ function QuantumToolboxAddons.pauli_sum(
                 zu = UInt64(z)
                 c = buf[z + 1] * inv_dim * _phase_neg_i(T, count_ones(xu & zu))
                 if abs(c) > atol
-                    push!(terms, QuKitCore.PauliString{1}(n, (xu,), (zu,)))
+                    push!(terms, QuKitCore.PauliString{1}(n, (_reverse_bits(xu, n),), (_reverse_bits(zu, n),)))
                     push!(coeffs, c)
                 end
             end

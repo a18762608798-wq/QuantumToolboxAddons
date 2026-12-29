@@ -10,8 +10,8 @@ import QuantumToolboxAddons
 Convert a vector of 3D site tensors arranged along qubits `1:n` with axis layout
 `(left, physical, right)` into an `ITensorMPS.MPS` on `sites`.
 
-Qubit `1` (`tensors[1]`, `sites[1]`) corresponds to the least significant (rightmost)
-position in computational basis ordering. Open boundary conditions require
+Qubit `1` (`tensors[1]`, `sites[1]`) corresponds to the most significant (leftmost)
+position in big-endian computational basis ordering. Open boundary conditions require
 `size(tensors[1], 1) == 1` and `size(tensors[end], 3) == 1`, and adjacent bond
 dimensions must match.
 """

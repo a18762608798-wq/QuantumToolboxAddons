@@ -81,15 +81,15 @@ end
         value = zero(eltype(v))
         for j in 1:L-1
             w = isodd(j) ? odd : even
-            if isodd(changed)
-                target = word ⊻ (UInt64(3)<<(j-1))
+            sh = L - 1 - j
+            if isodd(changed >> sh)
+                target = word ⊻ (UInt64(3) << sh)
                 dest = lo[Int(target&mask)+1] + hi[Int(target>>k)+1]
                 value += w * v[dest]
                 diag -= w
             else
                 diag += w
             end
-            changed >>= 1
         end
         xy*value + zz*diag*v[i]
     end

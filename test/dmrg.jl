@@ -11,7 +11,7 @@ function dmrg_dense_hamiltonian(L, s; delta=-2.0)
     for site in 1:L-1
         weight = isodd(site) ? 1 - s : s
         for (pauli, coupling) in ((X, exp(-delta)), (Y, exp(-delta)), (Z, exp(delta)))
-            operators = [i in (site, site + 1) ? pauli : identity for i in L:-1:1]
+            operators = [i in (site, site + 1) ? pauli : identity for i in 1:L]
             H .+= weight * coupling .* real.(reduce(kron, operators))
         end
     end
@@ -20,9 +20,11 @@ end
 
 function dmrg_dense_state(tensors, parameter)
     state = ones(1, 1)
-    for A in tensors
+    for A in reverse(tensors)
         left, _, right, _ = size(A)
-        state = reshape(state * reshape(A[:, :, :, parameter], left, 2 * right), :, right)
+        rphys = size(state, 2)
+        prod = reshape(reshape(A[:, :, :, parameter], left * 2, right) * state, left, 2, rphys)
+        state = reshape(permutedims(prod, (1, 3, 2)), left, 2 * rphys)
     end
     return vec(state)
 end

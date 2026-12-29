@@ -201,7 +201,7 @@ end
 
 Convert a `QuKitCore.PauliSum` into an exact `ITensorMPS.MPO` on `sites` using
 exact layered transition minimization (zero SVD truncation error). Qubit `1` maps to
-`sites[1]` (right-end LSB in computational basis ordering).
+`sites[1]` (big-endian / leftmost qubit in computational basis ordering).
 
 Works with any dimension-2 non-QN `ITensors.Index` vector (`"Qubit"`, `"S=1/2"`, or
 untagged `Index(2)`). Throws `ArgumentError` if any resulting bond dimension exceeds
@@ -346,7 +346,7 @@ end
 Decompose an `ITensorMPS.MPO` directly into a `QuKitCore.PauliSum` via branch-and-bound
 Pauli transfer-matrix traversal, without forming the `2^n × 2^n` dense operator.
 
-Site `1` maps to qubit `1` (right-end LSB). Terms with `abs(coeff) <= atol` are dropped.
+Site `1` maps to qubit `1` (big-endian / leftmost). Terms with `abs(coeff) <= atol` are dropped.
 Explicit `max_terms` and `max_nodes` limits prevent exponential blowup on high-rank or
 all-Pauli MPOs.
 """
