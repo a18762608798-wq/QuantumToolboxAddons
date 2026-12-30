@@ -7,7 +7,7 @@
 | 模块 | 导出接口 | 说明 |
 | --- | --- | --- |
 | 批量混合精度 DMRG | `batched_dmrg` | 跨参数批量双站点基态与激发态 DMRG，支持 `FP32` 预热 + `FP64` 精修、强键单重态初始化（`initial=:dimers`）及对称性偏置/惩罚（`xbias`、`zpenalty`）；GPU 路径使用 cuBLAS strided batched GEMM 与 cuSOLVER `syevBatched!` |
-| 精确对角化（ED） | `XXZChain`, `spin_sector`, `symmetry_sector`, `sector_map`, `low_energy` | 固定磁化扇区的 Lin-table 算符，以及自旋翻转与反射投影后的稀疏算符。两者均支持 CPU 和 CUDA 上的 KrylovKit 求解 |
+| 精确对角化（ED） | `XXZChain`, `spin_sector`, `symmetry_sector`, `DiscreteSymmetry`, `spin_flip`, `spatial_reflection`, `translation`, `site_permutation`, `discrete_symmetry`, `project_operator`, `expand_state`, `project_state`, `sector_map`, `low_energy` | 固定磁化扇区 Lin-table 算符，以及通用阿贝尔离散对称群投影（支持任意磁化扇区、实/复特征标、动量 $k$、自定义比特置换及任意哈密顿量 CSR 投影）。均支持 CPU 与 CUDA GPU 求解 |
 | 约化密度矩阵 | `reduced_density_matrix` | 从全态矢量或固定磁化扇区直接对其余格点求偏迹 |
 | 解析基准 | `ising_ground_energy` | 开边界横场 Ising 链精确基态能量（Jordan-Wigner / 双对角奇异值分解） |
 | 生态互转（弱依赖） | `pauli_sum`, `quantum_object`, `to_mpo`, `to_mps` | 在 `XXZChain` / `QuKitCore.PauliSum`、`QuantumToolbox.QuantumObject`、`ITensorMPS.MPO` / `MPS` 间无损互转 |
@@ -34,10 +34,15 @@ using QuantumToolboxAddons
 h = XXZChain(12, 0.37; delta=-2.0)
 ed = low_energy(h; nev=2)
 
-# 偶数链的零磁化扇区，可指定全局自旋翻转与空间反射本征值
+# 通用阿贝尔离散对称性投影（可自由组合自旋翻转、反射、周期平移/动量或自定义置换）
 sec = symmetry_sector(h.L; z2=1, refl=1)
 projected = low_energy(h, sec; nev=2)
-rho = reduced_density_matrix(ed.vectors[1], ed.sector, [1, 2])
+rho = reduced_density_matrix(expand_state(projected.vectors[1], sec), sec.spin, [1, 2])
+
+# 也支持任意磁化扇区、复特征标（动量 k）及任意自定义哈密顿量投影：
+# pbc_sec = symmetry_sector(spin_sector(8, 4), [translation(8; momentum=1), spin_flip(8; parity=-1)])
+# op = project_operator(H_or_row_fn, pbc_sec; device=:gpu)
+# res = low_energy(op, pbc_sec; nev=2)
 
 # 2. 跨参数求基态和第一激发态（CPU）
 dmrg = batched_dmrg(12, [0.2, 0.5, 0.8]; chi=32, nstates=2, ortho_weight=20.0,
