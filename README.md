@@ -6,8 +6,9 @@
 
 | 模块 | 导出接口 | 说明 |
 | --- | --- | --- |
-| 批量混合精度 DMRG | `batched_dmrg` | 跨参数批量双站点 DMRG，支持 `FP32` 预热 + `FP64` 精修、强键单重态初始化（`initial=:dimers`）及对称性偏置/惩罚（`xbias`、`zpenalty`）；GPU 路径使用 cuBLAS strided batched GEMM 与 cuSOLVER `syevBatched!` |
-| 无矩阵精确对角化（ED） | `XXZChain`, `spin_sector`, `sector_map`, `low_energy` | 固定自旋守恒扇区的 Lin-table 无矩阵 $Hv$ 算符，支持 CPU 多线程与 CUDA 核函数 + KrylovKit 低能本征求解 |
+| 批量混合精度 DMRG | `batched_dmrg` | 跨参数批量双站点基态与激发态 DMRG，支持 `FP32` 预热 + `FP64` 精修、强键单重态初始化（`initial=:dimers`）及对称性偏置/惩罚（`xbias`、`zpenalty`）；GPU 路径使用 cuBLAS strided batched GEMM 与 cuSOLVER `syevBatched!` |
+| 精确对角化（ED） | `XXZChain`, `spin_sector`, `symmetry_sector`, `sector_map`, `low_energy` | 固定磁化扇区的 Lin-table 算符，以及自旋翻转与反射投影后的稀疏算符。两者均支持 CPU 和 CUDA 上的 KrylovKit 求解 |
+| 约化密度矩阵 | `reduced_density_matrix` | 从全态矢量或固定磁化扇区直接对其余格点求偏迹 |
 | 解析基准 | `ising_ground_energy` | 开边界横场 Ising 链精确基态能量（Jordan-Wigner / 双对角奇异值分解） |
 | 生态互转（弱依赖） | `pauli_sum`, `quantum_object`, `to_mpo`, `to_mps` | 在 `XXZChain` / `QuKitCore.PauliSum`、`QuantumToolbox.QuantumObject`、`ITensorMPS.MPO` / `MPS` 间无损互转 |
 
@@ -33,8 +34,15 @@ using QuantumToolboxAddons
 h = XXZChain(12, 0.37; delta=-2.0)
 ed = low_energy(h; nev=2)
 
-# 2. 跨参数批量混合精度 DMRG（CPU）
-dmrg = batched_dmrg(12, [0.2, 0.5, 0.8]; chi=32, sweeps_fp32=2, sweeps_fp64=2)
+# 偶数链的零磁化扇区，可指定全局自旋翻转与空间反射本征值
+sec = symmetry_sector(h.L; z2=1, refl=1)
+projected = low_energy(h, sec; nev=2)
+rho = reduced_density_matrix(ed.vectors[1], ed.sector, [1, 2])
+
+# 2. 跨参数求基态和第一激发态（CPU）
+dmrg = batched_dmrg(12, [0.2, 0.5, 0.8]; chi=32, nstates=2, ortho_weight=20.0,
+                    sweeps_fp32=2, sweeps_fp64=4, krylov_dim=24)
+gaps = dmrg.energies[2, :] - dmrg.energies[1, :]
 
 # 3. 启用 GPU（在 gpu/ 环境下加载 CUDA）
 # using CUDA
@@ -43,6 +51,12 @@ dmrg = batched_dmrg(12, [0.2, 0.5, 0.8]; chi=32, sweeps_fp32=2, sweeps_fp64=2)
 #                         krylov_dim=10, batch_size=33, initial=:dimers,
 #                         xbias=2.0, zpenalty=0.7)
 ```
+
+格点 1 对应最高位。参考项目 `variational_qc` 的 Exp03 定义
+$P=Z_{\rm tot}^2-\bar X-R$，其 $P=-2$ 扇区对应 `z2=1, refl=1`。
+在 CUDA 环境中为 `low_energy(h, sec; device=:gpu)` 或 `sector_map(h, sec; device=:gpu)`
+加载 `CUDA`。调用 `reduced_density_matrix(psi, keep_sites)` 可直接处理全态矢量，
+输出按 `keep_sites` 的顺序排列，第一个保留格点为最高位。
 
 ## 测试与验证
 
@@ -61,5 +75,19 @@ julia --project=interop -t 4 interop/runtests.jl
 # L=32 交替键 XXZ 99 点 GPU 基准
 julia --project=gpu -t 4 benchmark/dmrg.jl gpu 32 96 99 4 4 10 33
 ```
+
+在 RTX PRO 4000 Blackwell 上，双精度 `z2=refl=1` 扇区取 `s=0.53`、`delta=-2`。
+下表为预热后三次测量的最短时间。每次 $Hv$ 测量取连续 100 次乘法的平均，
+求解时间含构造算符、GPU 上传和求两个本征对。CPU 使用 4 个 Julia 线程。
+
+| $L$ | 投影维数 | CPU / CUDA $Hv$ (µs) | CPU / CUDA 求解 (ms) |
+| ---: | ---: | ---: | ---: |
+| 16 | 3,299 | 25.1 / 5.7 | 9.9 / 118.7 |
+| 18 | 12,283 | 251.7 / 8.6 | 90.1 / 151.5 |
+| 20 | 46,508 | 385.2 / 185.7 | 200.3 / 175.1 |
+
+三组 CPU 与 CUDA 的最大低能本征值差为 $2.6\times10^{-13}$。
+同一 GPU 上，$L=24$、`chi=32` 的双态 DMRG 三点基准耗时 4.73 s，最大态间重叠
+为 $6.11\times10^{-9}$。
 
 详细说明见 [批量双站点 DMRG 文档](docs/dmrg.md) 与 [生态互转文档](docs/interop.md)。

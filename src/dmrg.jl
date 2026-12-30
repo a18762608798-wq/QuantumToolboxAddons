@@ -178,9 +178,39 @@ function _dmrg_apply(backend, left, W12, right, theta)
     return _dmrg_contract(backend, x, right, (2, 5), (2, 3))   # a, p, q, b
 end
 
+# Overlap environments carry (current bond, fixed bond, batch). MPS
+# tensors are real in both precision phases.
+function _dmrg_overlap_left(backend, env, current, fixed)
+    x = _dmrg_contract(backend, env, fixed, (2,), (1,))
+    return _dmrg_contract(backend, current, x, (1, 2), (1, 2))
+end
+
+function _dmrg_overlap_right(backend, env, current, fixed)
+    x = _dmrg_contract(backend, fixed, env, (3,), (2,))
+    return _dmrg_contract(backend, current, x, (2, 3), (2, 3))
+end
+
+function _dmrg_overlap_vector(backend, left, right, first, second)
+    pair = _dmrg_contract(backend, first, second, (3,), (1,))
+    x = _dmrg_contract(backend, left, pair, (2,), (1,))
+    v = _dmrg_contract(backend, x, right, (4,), (2,))
+    return reshape(v, :, 1, size(v, 5))
+end
+
+function _dmrg_state_overlaps(backend, mps, fixed)
+    edge = _dmrg_upload(backend, ones(eltype(first(mps)), 1, 1, size(first(mps), 4)))
+    return map(fixed) do previous
+        env = edge
+        for i in eachindex(mps)
+            env = _dmrg_overlap_left(backend, env, mps[i], previous[i])
+        end
+        Array(vec(env))
+    end
+end
+
 _dmrg_norm(v) = sqrt.(sum(abs2, v; dims=1))
 
-function _dmrg_lanczos(backend, left, W12, right, theta, krylov_dim)
+function _dmrg_lanczos(backend, left, W12, right, theta, krylov_dim, projectors, weight)
     T = eltype(theta)
     batch = size(theta, 5)
     dim = length(theta) ÷ batch
@@ -195,6 +225,10 @@ function _dmrg_lanczos(backend, left, W12, right, theta, krylov_dim)
     for j in 1:kmax
         Q[:, j:j, :] .= q
         w = reshape(_dmrg_apply(backend, left, W12, right, reshape(q, size(theta))), size(q))
+        for v in projectors
+            overlap = _dmrg_gemm(backend, 'T', 'N', v, q)
+            w .+= weight .* overlap .* v
+        end
         a = sum(q .* w; dims=1)
         alpha[j:j, :, :] .= a
         if j == 1
@@ -258,7 +292,8 @@ function _dmrg_split(backend, theta, keep, to_right)
     return reshape(X, left, 2, keep, batch), reshape(Y, keep, 2, right, batch)
 end
 
-function _dmrg_phase!(backend, mps, s_vals, delta, sweeps, krylov_dim, xbias, zpenalty)
+function _dmrg_phase!(backend, mps, s_vals, delta, sweeps, krylov_dim, xbias, zpenalty,
+                      fixed, ortho_weight)
     L = length(mps)
     T = eltype(first(mps))
     batch = length(s_vals)
@@ -273,18 +308,38 @@ function _dmrg_phase!(backend, mps, s_vals, delta, sweeps, krylov_dim, xbias, zp
     for i in L:-1:3
         right[i-1] = _dmrg_right(backend, right[i], mps[i], W[i])
     end
-    for _ in 1:sweeps
-        for i in 1:L-1
-            theta = _dmrg_contract(backend, mps[i], mps[i+1], (3,), (1,))
-            theta = _dmrg_lanczos(backend, left[i], pairs[i], right[i+1], theta, krylov_dim)
-            mps[i], mps[i+1] = _dmrg_split(backend, theta, size(mps[i], 3), true)
-            left[i+1] = _dmrg_left(backend, left[i], mps[i], W[i])
+    weight = T(ortho_weight)
+    overlap_edge = isempty(fixed) ? nothing : reshape(edge, 1, 1, batch)
+    overlaps = map(fixed) do previous
+        left_overlap, right_overlap = Vector{typeof(overlap_edge)}(undef, L), Vector{typeof(overlap_edge)}(undef, L)
+        left_overlap[1] = right_overlap[L] = overlap_edge
+        for i in L:-1:3
+            right_overlap[i-1] = _dmrg_overlap_right(backend, right_overlap[i], mps[i], previous[i])
         end
-        for i in L-1:-1:1
-            theta = _dmrg_contract(backend, mps[i], mps[i+1], (3,), (1,))
-            theta = _dmrg_lanczos(backend, left[i], pairs[i], right[i+1], theta, krylov_dim)
-            mps[i], mps[i+1] = _dmrg_split(backend, theta, size(mps[i], 3), false)
-            right[i] = _dmrg_right(backend, right[i+1], mps[i+1], W[i+1])
+        (; left=left_overlap, right=right_overlap, previous)
+    end
+    for _ in 1:sweeps
+        for to_right in (true, false)
+            sites = to_right ? (1:L-1) : (L-1:-1:1)
+            for i in sites
+                theta = _dmrg_contract(backend, mps[i], mps[i+1], (3,), (1,))
+                projectors = map(overlaps) do o
+                    _dmrg_overlap_vector(backend, o.left[i], o.right[i+1], o.previous[i], o.previous[i+1])
+                end
+                theta = _dmrg_lanczos(backend, left[i], pairs[i], right[i+1], theta, krylov_dim, projectors, weight)
+                mps[i], mps[i+1] = _dmrg_split(backend, theta, size(mps[i], 3), to_right)
+                if to_right
+                    left[i+1] = _dmrg_left(backend, left[i], mps[i], W[i])
+                    for o in overlaps
+                        o.left[i+1] = _dmrg_overlap_left(backend, o.left[i], mps[i], o.previous[i])
+                    end
+                else
+                    right[i] = _dmrg_right(backend, right[i+1], mps[i+1], W[i+1])
+                    for o in overlaps
+                        o.right[i] = _dmrg_overlap_right(backend, o.right[i+1], mps[i+1], o.previous[i+1])
+                    end
+                end
+            end
         end
     end
 
@@ -319,7 +374,7 @@ end
 """
     batched_dmrg(L, s_vals; delta=-2.0, chi=32, device=:cpu, sweeps_fp32=2,
                  sweeps_fp64=2, krylov_dim=8, seed=42, batch_size=nothing,
-                 return_tensors=true)
+                 return_tensors=true, nstates=1, ortho_weight=20.0)
 
 Approximate ground states of an open spin chain with bond interaction
 `exp(-delta)*(XX + YY) + exp(delta)*ZZ`. Odd bonds have weight `1 - s`
@@ -331,12 +386,26 @@ Returns `(; energies, tensors, time_fp32, time_fp64)`. Energies are a host
 last precision phase. Set `return_tensors=false` to skip their export.
 Timings are seconds summed over chunks, including environment construction,
 sweeps and final energy contraction. Load CUDA before requesting `:gpu`.
+
+For `nstates > 1`, optimize successive states with a positive penalty
+`ortho_weight` for overlap with each previously optimized state. Energies
+have shape `(nstates, length(s_vals))` and exclude all penalties and biases.
+`tensors[m]` holds state `m` in the same layout as the single-state result.
+The additional field `overlaps[j,k,p]` is the absolute overlap between states
+`j` and `k` at parameter index `p`.
 """
 function batched_dmrg(L::Integer, s_vals; delta::Real=-2.0, chi::Integer=32,
                       device::Symbol=:cpu, sweeps_fp32::Integer=2, sweeps_fp64::Integer=2,
                       krylov_dim::Integer=8, seed::Integer=42, batch_size::Union{Nothing,Integer}=nothing,
-                      return_tensors::Bool=true, xbias::Real=0.0, zpenalty::Real=0.0, initial::Symbol=:random)
+                      return_tensors::Bool=true, xbias::Real=0.0, zpenalty::Real=0.0, initial::Symbol=:random,
+                      nstates::Integer=1, ortho_weight::Real=20.0)
     L >= 2 || throw(ArgumentError("L must be at least 2"))
+    nstates >= 1 && (L >= 8sizeof(Int)-1 || nstates <= 1 << L) ||
+        throw(ArgumentError("invalid state count"))
+    if nstates > 1
+        weight = sweeps_fp32 > 0 ? Float32(ortho_weight) : Float64(ortho_weight)
+        isfinite(weight) && weight > 0 || throw(ArgumentError("expected a finite positive overlap penalty"))
+    end
     chi >= 1 || throw(ArgumentError("chi must be positive"))
     krylov_dim >= 2 || throw(ArgumentError("krylov_dim must be at least 2"))
     sweeps_fp32 >= 0 && sweeps_fp64 >= 0 && max(sweeps_fp32, sweeps_fp64) > 0 ||
@@ -364,40 +433,61 @@ function batched_dmrg(L::Integer, s_vals; delta::Real=-2.0, chi::Integer=32,
 
     batch = length(params)
     chunk_size = isnothing(batch_size) ? max(1, batch) : min(batch_size, max(1, batch))
-    energies = Vector{Float64}(undef, batch)
+    energies = Matrix{Float64}(undef, nstates, batch)
     rng = MersenneTwister(seed)
     start_type = sweeps_fp32 > 0 ? Float32 : Float64
     final_type = sweeps_fp64 > 0 ? Float64 : Float32
     bonds = _dmrg_bonds(Int(L), Int(chi))
-    tensors = return_tensors ? _dmrg_allocate_mps(final_type, bonds, batch) : nothing
+    tensors = return_tensors ? [_dmrg_allocate_mps(final_type, bonds, batch) for _ in 1:nstates] : nothing
+    overlaps = nstates > 1 ? zeros(Float64, nstates, nstates, batch) : nothing
     time_fp32 = time_fp64 = 0.0
     for first_index in 1:chunk_size:batch
         indices = first_index:min(first_index + chunk_size - 1, batch)
         chunk = view(params, indices)
-        mps = initial === :random ? _dmrg_initial_mps(backend, rng, start_type, bonds, length(chunk)) :
-              _dmrg_dimers(backend, start_type, bonds, chunk)
-        _dmrg_sync(backend)
-        if sweeps_fp32 > 0
-            time_fp32 += @elapsed begin
-                energy = _dmrg_phase!(backend, mps, chunk, delta64, sweeps_fp32, krylov_dim, xbias, zpenalty)
-                _dmrg_sync(backend)
-            end
-        end
-        if sweeps_fp64 > 0
-            time_fp64 += @elapsed begin
-                if start_type === Float32
-                    mps = _dmrg_recanonicalize!(backend, [Float64.(A) for A in mps])
+        fixed = ()
+        for m in 1:nstates
+            mps = m == 1 && initial === :dimers ? _dmrg_dimers(backend, start_type, bonds, chunk) :
+                  _dmrg_initial_mps(backend, rng, start_type, bonds, length(chunk))
+            weight = m == 1 ? 0.0 : ortho_weight
+            _dmrg_sync(backend)
+            if sweeps_fp32 > 0
+                time_fp32 += @elapsed begin
+                    fixed32 = final_type === Float64 ? map(state -> [Float32.(A) for A in state], fixed) : fixed
+                    energy = _dmrg_phase!(backend, mps, chunk, delta64, sweeps_fp32, krylov_dim,
+                                          xbias, zpenalty, fixed32, weight)
+                    _dmrg_sync(backend)
                 end
-                energy = _dmrg_phase!(backend, mps, chunk, delta64, sweeps_fp64, krylov_dim, xbias, zpenalty)
-                _dmrg_sync(backend)
             end
-        end
-        energies[indices] .= Array(energy)
-        if return_tensors
-            for i in eachindex(mps)
-                tensors[i][:, :, :, indices] .= Array(mps[i])
+            if sweeps_fp64 > 0
+                time_fp64 += @elapsed begin
+                    if start_type === Float32
+                        mps = _dmrg_recanonicalize!(backend, [Float64.(A) for A in mps])
+                    end
+                    energy = _dmrg_phase!(backend, mps, chunk, delta64, sweeps_fp64, krylov_dim,
+                                          xbias, zpenalty, fixed, weight)
+                    _dmrg_sync(backend)
+                end
+            end
+            energies[m, indices] .= Array(energy)
+            if return_tensors
+                for i in eachindex(mps)
+                    tensors[m][i][:, :, :, indices] .= Array(mps[i])
+                end
+            end
+            if nstates > 1
+                for (k, overlap) in enumerate(_dmrg_state_overlaps(backend, mps, fixed))
+                    overlaps[m, k, indices] .= abs.(overlap)
+                    overlaps[k, m, indices] .= abs.(overlap)
+                end
+                overlaps[m, m, indices] .= 1
+                if m < nstates
+                    m == 1 ? (fixed = [mps]) : push!(fixed, mps)
+                end
             end
         end
     end
-    return (; energies, tensors, time_fp32, time_fp64)
+    if nstates == 1
+        return (; energies=vec(energies), tensors=isnothing(tensors) ? nothing : only(tensors), time_fp32, time_fp64)
+    end
+    return (; energies, tensors, time_fp32, time_fp64, overlaps)
 end

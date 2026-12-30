@@ -18,16 +18,7 @@ function dmrg_dense_hamiltonian(L, s; delta=-2.0)
     return Symmetric(H)
 end
 
-function dmrg_dense_state(tensors, parameter)
-    state = ones(1, 1)
-    for A in reverse(tensors)
-        left, _, right, _ = size(A)
-        rphys = size(state, 2)
-        prod = reshape(reshape(A[:, :, :, parameter], left * 2, right) * state, left, 2, rphys)
-        state = reshape(permutedims(prod, (1, 3, 2)), left, 2 * rphys)
-    end
-    return vec(state)
-end
+include("mps_reference.jl")
 
 @testset "Batched two-site DMRG (CPU)" begin
     params = [0.0, 0.23, 0.5, 1.0]

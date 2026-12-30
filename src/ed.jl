@@ -58,16 +58,19 @@ struct SectorMap{S,T}
 end
 Base.size(a::SectorMap) = (length(a.sector),length(a.sector))
 
+function _ed_backend(device)
+    device === :cpu && return nothing
+    device === :gpu || throw(ArgumentError("unknown device"))
+    ext = Base.get_extension(@__MODULE__, :EDCUDAExt)
+    isnothing(ext) && throw(ArgumentError("load CUDA before selecting the GPU"))
+    return ext
+end
+
 function sector_map(h::XXZChain,s::SpinSector=spin_sector(h.L); device=:cpu, precision=Float64)
     s.L==h.L || throw(DimensionMismatch("sector width"))
     precision in (Float32,Float64) || throw(ArgumentError("expected Float32 or Float64"))
-    if device===:gpu
-        ext = Base.get_extension(@__MODULE__,:EDCUDAExt)
-        isnothing(ext) && throw(ArgumentError("load CUDA before selecting the GPU"))
-        s = ext.upload(s)
-    elseif device !== :cpu
-        throw(ArgumentError("unknown device"))
-    end
+    ext = _ed_backend(device)
+    isnothing(ext) || (s = ext.upload(s))
     SectorMap(s, precision(1-h.s),precision(h.s),precision(2exp(-h.delta)),precision(exp(h.delta)))
 end
 
@@ -119,11 +122,19 @@ function low_energy(h::XXZChain;down=h.L÷2, nev=1,device=:cpu,tol=1e-11,
     s = spin_sector(h.L,down;max_states)
     1 <= nev <= length(s) || throw(ArgumentError("invalid eigenvalue count"))
     a = sector_map(h,s;device)
-    x = randn(rng,length(s))
-    v = similar(a.sector.states,Float64)
-    copyto!(v,x)
-    vals,vecs,info = KrylovKit.eigsolve(a,v,nev,:SR;ishermitian=true,tol,maxiter,
-                                        krylovdim=min(length(s),max(30,2nev+2)))
+    return _ed_ritz(a, s, a.sector.states; nev, tol, maxiter, rng)
+end
+
+function _ed_start(storage, n, rng)
+    v = similar(storage, Float64)
+    return copyto!(v, randn(rng, n))
+end
+
+function _ed_ritz(a, s, storage; nev, tol, maxiter, rng)
+    n = length(s)
+    v = _ed_start(storage, n, rng)
+    vals,vecs,info = KrylovKit.eigsolve(a, v, nev, :SR; ishermitian=true, tol, maxiter,
+                                        krylovdim=min(n, max(30, 2nev+2)))
     info.converged >= nev || error("only $(info.converged) Ritz pairs converged")
     (;energies=vals[1:nev],vectors=vecs[1:nev],residuals=info.normres[1:nev],sector=s)
 end
