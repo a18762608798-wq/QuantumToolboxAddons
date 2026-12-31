@@ -7,7 +7,7 @@
 | 模块 | 导出接口 | 说明 |
 | --- | --- | --- |
 | 批量混合精度 DMRG | `batched_dmrg`, `solve_dmrg`, `DenseMPO`, `pauli_mpo`, `add_mpo`, `scale_mpo`, `dense_matrix`, `mpo_expectation` | 模型无关的批量双站点基态与激发态 DMRG，原生支持任意实/复 `DenseMPO`、任意局部物理维数 $d$、`pauli_mpo` 无损压缩构造及 `QuKitCore.PauliSum` 直接求解；支持 `FP32`/`ComplexF32` 预热 + `FP64`/`ComplexF64` 精修、外部惩罚 MPO 与正交激发态；GPU 路径使用 cuBLAS strided batched GEMM 与 cuSOLVER `syevBatched!` |
-| 精确对角化（ED） | `XXZChain`, `spin_sector`, `symmetry_sector`, `DiscreteSymmetry`, `spin_flip`, `spatial_reflection`, `translation`, `site_permutation`, `discrete_symmetry`, `project_operator`, `expand_state`, `project_state`, `sector_map`, `low_energy` | 通用 CSR 精确对角化（全 $2^L$ 空间、固定磁化 `SpinSector`、任意阿贝尔离散对称群 `SymmetrySector`），支持任意 bitstring 行函数、稠密矩阵或 `QuKitCore.PauliSum`（含实/复算符与非 $U(1)$ 模型），CPU 与 CUDA GPU 全支持 |
+| 精确对角化（ED） | `XXZChain`, `spin_sector`, `symmetry_sector`, `DiscreteSymmetry`, `spin_flip`, `spatial_reflection`, `translation`, `site_permutation`, `discrete_symmetry`, `project_operator`, `expand_state`, `project_state`, `sector_map`, `low_energy`, `batched_eigen`, `batched_ed` | 通用大矩阵 CSR 精确对角化（全 $2^L$ 空间、固定磁化 `SpinSector`、任意阿贝尔离散对称群 `SymmetrySector`），以及针对海量小/中矩阵参数扫描的批量稠密对角化 `batched_eigen` / `batched_ed`（GPU 端 GEMM 组装 + `cuSOLVER.syevBatched!`），实/复算符、CPU/CUDA GPU 全支持 |
 | 约化密度矩阵 | `reduced_density_matrix` | 从全态矢量或固定磁化扇区直接对其余格点求偏迹 |
 | 解析基准 | `ising_ground_energy` | 开边界横场 Ising 链精确基态能量（Jordan-Wigner / 双对角奇异值分解） |
 | 生态互转（弱依赖） | `pauli_sum`, `quantum_object`, `to_mpo`, `to_mps` | 在 `XXZChain` / `QuKitCore.PauliSum`、`QuantumToolbox.QuantumObject`、`ITensorMPS.MPO` / `MPS` 间无损互转 |
@@ -19,7 +19,7 @@
 | 扩展 | 触发依赖 | 功能 |
 | --- | --- | --- |
 | `DMRGCUDAExt` | `CUDA` | `batched_dmrg(...; device=:gpu)` 批量 GPU 双站点 DMRG |
-| `EDCUDAExt` | `CUDA` | `sector_map` / `low_energy(...; device=:gpu)` GPU 无矩阵 $Hv$ |
+| `EDCUDAExt` | `CUDA` | `sector_map` / `low_energy` GPU 无矩阵与 CSR $Hv$；`batched_eigen` / `batched_ed(...; device=:gpu)` 批量 GPU 稠密特征分解（`cuSOLVER.syevBatched!`） |
 | `QuKitExt` | `QuKitCore` | `pauli_sum(::XXZChain)`；`to_mpo(::PauliSum)` 原生 `DenseMPO`；任意 `PauliSum` 的 `batched_dmrg`/`solve_dmrg` 与全空间/`SpinSector`/`SymmetrySector` `sector_map`/`low_energy`（CPU + GPU） |
 | `QuantumToolboxExt` | `QuKitCore`, `QuantumToolbox` | `quantum_object(::PauliSum)` ↔ `pauli_sum(::QuantumObject)` |
 | `ITensorsExt` | `ITensors`, `ITensorMPS` | `to_mps(tensors, sites)` |

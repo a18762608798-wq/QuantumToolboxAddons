@@ -40,4 +40,56 @@ function (a::SymmetryMap)(v::CuVector)
     return out
 end
 
+function _syev_batched_chunk!(dH::CuArray{T,3}, k_nev::Int, vectors::Bool) where {T}
+    if vectors
+        dW, dV = CUDA.cuSOLVER.syevBatched!('V', 'L', dH; check=true)
+        vals = Array(view(dW, 1:k_nev, :))
+        vecs = Array(view(dV, :, 1:k_nev, :))
+        return vals, vecs
+    else
+        dW = CUDA.cuSOLVER.syevBatched!('N', 'L', dH; check=true)
+        return Array(view(dW, 1:k_nev, :)), nothing
+    end
+end
+
+function batched_eigen_gpu(H_batch::AbstractArray{<:Number,3}, ::Type{T},
+                           chunk::Int, k_nev::Int, vectors::Bool) where {T}
+    N = size(H_batch, 1)
+    B = size(H_batch, 3)
+    R = real(T)
+    vals = Matrix{R}(undef, k_nev, B)
+    vecs = vectors ? Array{T,3}(undef, N, k_nev, B) : nothing
+    for first_idx in 1:chunk:B
+        idx = first_idx:min(first_idx + chunk - 1, B)
+        sub = view(H_batch, :, :, idx)
+        dH = sub isa CuArray{T,3} ? copy(sub) : CuArray{T,3}(sub)
+        w, v = _syev_batched_chunk!(dH, k_nev, vectors)
+        vals[:, idx] .= w
+        if vectors
+            vecs[:, :, idx] .= v
+        end
+    end
+    return (; values=vals, vectors=vecs)
+end
+
+function batched_ed_gpu(O_mat::Matrix{T}, C_mat::Matrix{T}, N::Int,
+                        chunk::Int, k_nev::Int, vectors::Bool) where {T}
+    B = size(C_mat, 2)
+    R = real(T)
+    dO = CuMatrix{T}(O_mat)
+    vals = Matrix{R}(undef, k_nev, B)
+    vecs = vectors ? Array{T,3}(undef, N, k_nev, B) : nothing
+    for first_idx in 1:chunk:B
+        idx = first_idx:min(first_idx + chunk - 1, B)
+        dC = CuMatrix{T}(view(C_mat, :, idx))
+        dH = reshape(dO * dC, N, N, length(idx))
+        w, v = _syev_batched_chunk!(dH, k_nev, vectors)
+        vals[:, idx] .= w
+        if vectors
+            vecs[:, :, idx] .= v
+        end
+    end
+    return (; values=vals, vectors=vecs)
+end
+
 end

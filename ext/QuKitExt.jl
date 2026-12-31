@@ -4,8 +4,8 @@ using QuKitCore
 using Random
 import QuantumToolboxAddons
 import QuantumToolboxAddons: pauli_sum, to_mpo, solve_dmrg, batched_dmrg, sector_map, low_energy,
-                             XXZChain, DenseMPO, pauli_mpo, SpinSector, SymmetrySector,
-                             DiscreteSymmetry, spin_sector, symmetry_sector, project_operator
+                             batched_ed, XXZChain, DenseMPO, pauli_mpo, SpinSector, SymmetrySector,
+                             SymmetryMap, DiscreteSymmetry, spin_sector, symmetry_sector, project_operator
 
 function pauli_sum(h::XXZChain)
     labels, coeffs = String[], Float64[]
@@ -182,6 +182,48 @@ function low_energy(h::PauliSum;
     end
     a = sector_map(h; device=device, precision=precision)
     return low_energy(a; nev=nev, tol=tol, maxiter=maxiter, rng=rng)
+end
+
+function _symmetry_map_to_dense(a::SymmetryMap)
+    n = size(a, 1)
+    T = eltype(a.nzval)
+    M = zeros(T, n, n)
+    rp, cv, nz = Vector(a.rowptr), Vector(a.colval), Vector(a.nzval)
+    @inbounds for r in 1:n
+        for p in rp[r]:(rp[r + 1] - 1)
+            M[r, cv[p]] = nz[p]
+        end
+    end
+    return M
+end
+
+"""
+    batched_ed(basis_ops::AbstractVector{<:PauliSum}, coeffs::AbstractMatrix{<:Number};
+               sector=nothing, device=:cpu, precision=Float64, batch_size=nothing,
+               vectors=true, nev=nothing)
+
+High-throughput batched dense ED directly from a basis of `QuKitCore.PauliSum`
+operators (optionally projected onto a `SpinSector` or `SymmetrySector`) and an
+`(M, B)` coefficient matrix, on CPU or CUDA GPU.
+"""
+function batched_ed(
+    basis_ops::AbstractVector{<:PauliSum},
+    coeffs::AbstractMatrix{<:Number};
+    sector::Union{Nothing,SpinSector,SymmetrySector}=nothing,
+    device::Symbol=:cpu,
+    precision::Type{<:AbstractFloat}=Float64,
+    batch_size::Union{Nothing,Integer}=nothing,
+    vectors::Bool=true,
+    nev::Union{Nothing,Integer}=nothing,
+)
+    !isempty(basis_ops) || throw(ArgumentError("expected at least one PauliSum basis operator"))
+    dense_ops = map(basis_ops) do h
+        a = isnothing(sector) ? sector_map(h; device=:cpu, precision=precision) :
+            sector_map(h, sector; device=:cpu, precision=precision)
+        _symmetry_map_to_dense(a)
+    end
+    return batched_ed(dense_ops, coeffs; device=device, precision=precision,
+                      batch_size=batch_size, vectors=vectors, nev=nev)
 end
 
 end

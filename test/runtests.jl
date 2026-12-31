@@ -7,4 +7,5 @@ using Test
     include("density.jl")
     include("excited.jl")
     include("mpo_general.jl")
+    include("batched_ed.jl")
 end
