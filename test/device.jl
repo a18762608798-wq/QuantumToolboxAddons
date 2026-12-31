@@ -1,7 +1,7 @@
 using LinearAlgebra, Random, Test
 using QuantumToolboxAddons
 
-@testset "Device selection on small workloads" begin
+@testset "CPU defaults and device validation" begin
     h = XXZChain(4, 0.53)
     spin = spin_sector(4, 2)
     sym = symmetry_sector(4)
@@ -36,18 +36,15 @@ using QuantumToolboxAddons
     ext = Base.get_extension(pkg, :EDCUDAExt)
     cuda_available = !isnothing(ext) && ext.is_functional()
     for run in cases
-        @test run() ≈ run(; device=:cpu)
-        @test run(; device=:auto) isa Union{Array,Number}
+        cpu = run(; device=:cpu)
+        for result in (run(), run(; device=:auto))
+            @test result isa Union{Array,Number}
+            @test result ≈ cpu
+        end
         @test_throws ArgumentError run(; device=:invalid)
         @test_throws ArgumentError run(; device="gpu")
         if !cuda_available
             @test_throws ArgumentError run(; device=:gpu)
         end
-    end
-    if !cuda_available
-        @test isnothing(pkg._ed_backend(:auto; profitable=true))
-        @test pkg._resolve_dmrg_backend(:auto, 16, 32, 32) isa pkg._DMRGCPU
-        H_eligible = zeros(Float64, 16, 16, 128)
-        @test batched_eigen(H_eligible) == batched_eigen(H_eligible; device=:cpu)
     end
 end

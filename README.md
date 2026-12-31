@@ -75,24 +75,10 @@ $P=Z_{\rm tot}^2-\bar X-R$，其 $P=-2$ 扇区对应 `z2=1, refl=1`。
 ## 设备选择
 
 `sector_map`、`project_operator`、`low_energy`、`batched_eigen`、`batched_ed`、
-`batched_dmrg` 和 `solve_dmrg`（含 QuKit 重载）默认使用 `device=:auto`。加载
-`CUDA` 后，扩展会在设备可用且负载达到下表条件时选择 GPU，其余情况使用 CPU。
-`device=:cpu` 强制使用 CPU。`device=:gpu` 强制使用 GPU，CUDA 扩展未加载或设备
-不可用时抛出 `ArgumentError`。其他设备值也会抛出 `ArgumentError`。
-
-| 计算 | `:auto` 选择 GPU 的规模条件 |
-| --- | --- |
-| 无矩阵 ED | 扇区维数 `N ≥ 48_000` |
-| CSR 投影与 ED | 扇区维数 `N ≥ 131_072` 且 `nnz ≥ 1_048_576` |
-| 单精度批量稠密 ED（实数或复数） | `16 ≤ N ≤ 64` 且每块 `B ≥ 32` |
-| 双精度实数批量稠密 ED，求本征向量 | `16 ≤ N ≤ 64` 且每块 `B ≥ 128` |
-| 双精度实数批量稠密 ED，仅求本征值 | `16 ≤ N ≤ 24` 且每块 `B ≥ 128` |
-| 双精度复数批量稠密 ED | `16 ≤ N ≤ 32` 且每块 `B ≥ 128` |
-| 双站点 DMRG | `L ≥ 12`、有效键维 `χ ≥ 8` 且每块 `B ≥ 32`，或 `L ≥ 16`、`χ ≥ 32` 且每块 `B ≥ 8` |
-
-`B` 取常规分块大小，受批量总数和 `batch_size` 限制。DMRG 的有效键维受局部空间
-维数和 `chi` 共同约束。矩阵维数远大于稠密 ED 表中的范围时，cuSOLVER 批处理的
-相对收益会随精度和输出而变，自动策略采用上表的实测区间。
+`batched_dmrg` 和 `solve_dmrg`（含 QuKit 重载）默认使用 CPU。显式传入
+`device=:auto` 或 `device=:cpu` 也使用 CPU，即使 CUDA 已加载且设备可用。
+需要使用 GPU 时，先加载 `CUDA`，再显式传入 `device=:gpu`。显式选择 GPU 时，
+扩展未加载或设备不可用会抛出 `ArgumentError`。无效的 `device` 值也会抛出该错误。
 
 稀疏算符的 Ritz 向量位于求解设备，预构造的 `SymmetryMap` 会按 `low_energy` 的
 `device` 设置在需要时迁移。对 GPU 算符连续做乘法时，传入 `CuVector` 可以让
@@ -115,17 +101,23 @@ export OPENBLAS_NUM_THREADS=1
 /usr/local/bin/julia --project=interop -t 4 interop/runtests.jl
 
 # 加载 CUDA 的跨生态互转测试
-JULIA_LOAD_PATH="@:$PWD/gpu:@stdlib" /usr/local/bin/julia --project=interop -t 4 -e 'using CUDA; CUDA.functional(true); CUDA.allowscalar(false); include("interop/runtests.jl")'
+JULIA_LOAD_PATH="@:$PWD/gpu:@stdlib" /usr/local/bin/julia --project=interop -t 4 -e 'using CUDA; @assert CUDA.functional(true); CUDA.allowscalar(false); include("interop/runtests.jl")'
 
-# CUDA 已加载但设备不可用的回退
+# CUDA 已加载但设备不可用时，验证 CPU 默认行为和显式 GPU 报错
 CUDA_VISIBLE_DEVICES='' /usr/local/bin/julia --project=gpu -t 4 -e 'using CUDA, Test; @test !CUDA.functional(); include("test/device.jl")'
+```
 
+## 性能基准
+
+```bash
 # 比较稀疏 ED、批量稠密 ED 和 DMRG 的 CPU / CUDA 耗时
 /usr/local/bin/julia --project=gpu -t 4 benchmark/device.jl
 
 # L=32 交替键 XXZ 99 点 GPU 基准
 /usr/local/bin/julia --project=gpu -t 4 benchmark/dmrg.jl gpu 32 96 99 4 4 10 33
 ```
+
+脚本分别显式选择 CPU 和 GPU。以下实测数据仅供参考，项目应在目标机器上复测。库不会用表中数值选择设备。
 
 基准设备为 AMD Ryzen Threadripper PRO 7965WX 与 NVIDIA RTX PRO 4000 Blackwell。
 Julia 1.12.7 使用 4 个 Julia 线程和 1 个 BLAS 线程，CUDA.jl 6.6.0。表内为预热后

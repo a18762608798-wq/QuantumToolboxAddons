@@ -5,12 +5,11 @@ function _validate_device(device)
 end
 
 # The extension object represents GPU placement; nothing represents CPU placement.
-function _cuda_backend(device, extension::Symbol, profitable::Bool)
+function _cuda_backend(device, extension::Symbol)
     _validate_device(device)
-    (device === :cpu || (device === :auto && !profitable)) && return nothing
+    device === :gpu || return nothing
     ext = Base.get_extension(@__MODULE__, extension)
     !isnothing(ext) && ext.is_functional() && return ext
-    device === :auto && return nothing
     isnothing(ext) && throw(ArgumentError("load CUDA before selecting device=:gpu"))
     throw(ArgumentError("CUDA is loaded but no functional CUDA device is available"))
 end

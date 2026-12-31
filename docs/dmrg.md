@@ -38,7 +38,7 @@ result = batched_dmrg(32, s_vals; delta=-2.0, chi=32, device=:cpu,
                       sweeps_fp32=2, sweeps_fp64=2, krylov_dim=8, seed=42)
 ```
 
-CUDA 路径使用 CUDA.jl 6.6 所提供的 cuBLAS 和 cuSOLVER 封装，批量特征分解要求 cuSOLVER 11.7.1 或更高版本。默认 `device=:auto` 根据链长、有效键维数和每块批量大小选择设备，规模条件见 [README](../README.md#设备选择)。加载 `CUDA` 后可用 `device=:gpu` 强制选择 GPU。
+CUDA 路径使用 CUDA.jl 6.6 所提供的 cuBLAS 和 cuSOLVER 封装，批量特征分解要求 cuSOLVER 11.7.1 或更高版本。默认在 CPU 上执行，显式传入 `device=:auto` 也使用 CPU。加载 `CUDA` 后，显式传入 `device=:gpu` 即可选择 GPU。
 
 ```julia
 using CUDA, QuantumToolboxAddons
@@ -89,6 +89,8 @@ OPENBLAS_NUM_THREADS=1 julia --project=gpu -t 4 benchmark/dmrg.jl gpu 32 96 99 4
 ```
 
 基准脚本依次接受设备、链长、键维数上限、参数点数、FP32 轮数、FP64 轮数、Lanczos 维数和批大小。批大小填 0 时整批计算。脚本先做小批预热，然后输出总耗时、阶段耗时和每个参数的能量。
+
+以下历史基准仅描述测试硬件上的表现，库不会用这些结果选择设备。
 
 在 NVIDIA RTX PRO 4000 Blackwell（24 GB）上，针对 $L=32, \delta=-2.0$ 的 99 个均匀参数点 $s \in [0.01, 0.99]$（对照 `variational_qc` ITensor `chi=512` 基准）的 GPU 实测结果如下：
 

@@ -440,33 +440,20 @@ function _validate_dmrg_args(L, chi, krylov_dim, sweeps_fp32, sweeps_fp64, batch
     return nothing
 end
 
-# Measured with both direct contractions and DenseMPOs. See benchmark/device.jl.
-const _AUTO_DMRG_MIN_L = 12
-const _AUTO_DMRG_MIN_CHI = 8
-const _AUTO_DMRG_MIN_BATCH = 32
-const _AUTO_DMRG_LARGE_BOND_MIN_L = 16
-const _AUTO_DMRG_LARGE_BOND_MIN_CHI = 32
-const _AUTO_DMRG_LARGE_BOND_MIN_BATCH = 8
-
-function _resolve_dmrg_backend(device, L, chi, chunk)
-    profitable = (L >= _AUTO_DMRG_MIN_L && chi >= _AUTO_DMRG_MIN_CHI && chunk >= _AUTO_DMRG_MIN_BATCH) ||
-                 (L >= _AUTO_DMRG_LARGE_BOND_MIN_L && chi >= _AUTO_DMRG_LARGE_BOND_MIN_CHI &&
-                  chunk >= _AUTO_DMRG_LARGE_BOND_MIN_BATCH)
-    ext = _cuda_backend(device, :DMRGCUDAExt, profitable)
+function _resolve_dmrg_backend(device)
+    ext = _cuda_backend(device, :DMRGCUDAExt)
     return isnothing(ext) ? _DMRGCPU() : ext.gpu_backend()
 end
 
 """
-    batched_dmrg(mpos::AbstractVector{<:DenseMPO}; chi=32, device=:auto,
+    batched_dmrg(mpos::AbstractVector{<:DenseMPO}; chi=32, device=:cpu,
                  sweeps_fp32=2, sweeps_fp64=2, krylov_dim=8, seed=42,
                  batch_size=nothing, return_tensors=true, nstates=1,
                  ortho_weight=20.0, penalty_mpos=nothing)
 
 Model-agnostic batched two-site finite DMRG over an arbitrary batch of `DenseMPO`
 Hamiltonians (real or complex, arbitrary local physical dimensions) on CPU or CUDA GPU.
-`device=:auto` selects CUDA when the extension is functional and the chain length,
-attainable MPS bond dimension, and batch size per chunk meet the GPU thresholds.
-Use `:cpu` or `:gpu` to select a backend explicitly.
+The default and `device=:auto` use the CPU. Select `device=:gpu` to use CUDA.
 
 If `penalty_mpos` is supplied (same length as `mpos`), sweeps minimize `mpos[k] + penalty_mpos[k]`
 while final reported `energies` are always re-evaluated with the physical `mpos[k]`.
@@ -474,7 +461,7 @@ For `nstates > 1`, successive excited states are found via rank-one overlap pena
 `ortho_weight * |ψ_k⟩⟨ψ_k|`.
 """
 function batched_dmrg(mpos::AbstractVector{<:DenseMPO}; chi::Integer=32,
-                      device=:auto, sweeps_fp32::Integer=2, sweeps_fp64::Integer=2,
+                      device=:cpu, sweeps_fp32::Integer=2, sweeps_fp64::Integer=2,
                       krylov_dim::Integer=8, seed::Integer=42,
                       batch_size::Union{Nothing,Integer}=nothing,
                       return_tensors::Bool=true, nstates::Integer=1,
@@ -503,7 +490,7 @@ function batched_dmrg(mpos::AbstractVector{<:DenseMPO}; chi::Integer=32,
 
     chunk_size = isnothing(batch_size) ? max(1, batch) : min(Int(batch_size), max(1, batch))
     bonds = _dmrg_bonds(sdims, Int(chi))
-    backend = _resolve_dmrg_backend(device, L, maximum(bonds), chunk_size)
+    backend = _resolve_dmrg_backend(device)
     energies = Matrix{Float64}(undef, nstates, batch)
     rng = MersenneTwister(seed)
     tensors = return_tensors ? [_dmrg_allocate_mps(final_type, bonds, sdims, batch) for _ in 1:nstates] : nothing
@@ -571,7 +558,7 @@ function batched_dmrg(mpos::AbstractVector{<:DenseMPO}; chi::Integer=32,
 end
 
 """
-    solve_dmrg(mpo::DenseMPO; chi=32, device=:auto, sweeps_fp32=2, sweeps_fp64=2,
+    solve_dmrg(mpo::DenseMPO; chi=32, device=:cpu, sweeps_fp32=2, sweeps_fp64=2,
                krylov_dim=8, seed=42, return_tensors=true, nstates=1,
                ortho_weight=20.0, penalty_mpo=nothing)
 
@@ -600,7 +587,7 @@ end
 batched_dmrg(mpo::DenseMPO; kwargs...) = solve_dmrg(mpo; kwargs...)
 
 """
-    batched_dmrg(L, s_vals; delta=-2.0, chi=32, device=:auto, sweeps_fp32=2,
+    batched_dmrg(L, s_vals; delta=-2.0, chi=32, device=:cpu, sweeps_fp32=2,
                  sweeps_fp64=2, krylov_dim=8, seed=42, batch_size=nothing,
                  return_tensors=true, xbias=0.0, zpenalty=0.0, initial=:random,
                  nstates=1, ortho_weight=20.0)
@@ -610,7 +597,7 @@ Convenience overload of `batched_dmrg` for the open-boundary alternating SSH-XXZ
 Device selection follows the `DenseMPO` overload.
 """
 function batched_dmrg(L::Integer, s_vals; delta::Real=-2.0, chi::Integer=32,
-                      device=:auto, sweeps_fp32::Integer=2, sweeps_fp64::Integer=2,
+                      device=:cpu, sweeps_fp32::Integer=2, sweeps_fp64::Integer=2,
                       krylov_dim::Integer=8, seed::Integer=42, batch_size::Union{Nothing,Integer}=nothing,
                       return_tensors::Bool=true, xbias::Real=0.0, zpenalty::Real=0.0, initial::Symbol=:random,
                       nstates::Integer=1, ortho_weight::Real=20.0)
@@ -628,7 +615,7 @@ function batched_dmrg(L::Integer, s_vals; delta::Real=-2.0, chi::Integer=32,
     start_type = sweeps_fp32 > 0 ? Float32 : Float64
     final_type = sweeps_fp64 > 0 ? Float64 : Float32
     bonds = _dmrg_bonds(Int(L), Int(chi))
-    backend = _resolve_dmrg_backend(device, L, maximum(bonds), chunk_size)
+    backend = _resolve_dmrg_backend(device)
     tensors = return_tensors ? [_dmrg_allocate_mps(final_type, bonds, batch) for _ in 1:nstates] : nothing
     overlaps = nstates > 1 ? zeros(Float64, nstates, nstates, batch) : nothing
     time_fp32 = time_fp64 = 0.0

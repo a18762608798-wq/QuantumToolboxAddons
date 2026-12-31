@@ -1,5 +1,6 @@
 # Run with OPENBLAS_NUM_THREADS=1 julia --project=gpu -t 4 benchmark/device.jl.
-# Pass sparse, dense, dense-types or dmrg to measure just one group.
+# Pass sparse, dense, dense-types or dmrg to select benchmark groups.
+# Each workload is timed with explicit CPU and GPU selection.
 using CUDA
 using LinearAlgebra
 using QuantumToolboxAddons
@@ -74,7 +75,7 @@ end
 CUDA.functional(true)
 CUDA.allowscalar(false)
 println("Julia threads=$(Threads.nthreads()), BLAS threads=$(BLAS.get_num_threads())")
-println("operation,dimensions...,CPU ms,GPU ms")
+println("operation,dimensions...,device=:cpu (ms),device=:gpu (ms)")
 function dense_types()
     dense((16, 24, 32, 48, 56, 64), (32, 128), (Float32, Float64, ComplexF32, ComplexF64))
 end

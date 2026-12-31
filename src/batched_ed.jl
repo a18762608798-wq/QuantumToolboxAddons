@@ -12,27 +12,6 @@ function _normalize_batch_eltype(::Type{T}) where {T<:Number}
     return T <: Complex ? ComplexF64 : Float64
 end
 
-# Batched cuSOLVER is most competitive in this size range. The double-precision
-# limits also depend on whether LAPACK would compute eigenvectors.
-# See benchmark/device.jl, including the dense-types sweep.
-const _AUTO_DENSE_MIN_N = 16
-const _AUTO_DENSE_MAX_N = 64
-const _AUTO_DENSE_FP32_MIN_BATCH = 32
-const _AUTO_DENSE_FP64_MIN_BATCH = 128
-const _AUTO_DENSE_REAL_FP64_VALUES_MAX_N = 24
-const _AUTO_DENSE_COMPLEX_FP64_MAX_N = 32
-
-function _dense_ed_backend(device, N, chunk, ::Type{T}, vectors) where {T}
-    max_n, min_batch = if real(T) === Float32
-        _AUTO_DENSE_MAX_N, _AUTO_DENSE_FP32_MIN_BATCH
-    elseif T <: Complex
-        _AUTO_DENSE_COMPLEX_FP64_MAX_N, _AUTO_DENSE_FP64_MIN_BATCH
-    else
-        (vectors ? _AUTO_DENSE_MAX_N : _AUTO_DENSE_REAL_FP64_VALUES_MAX_N), _AUTO_DENSE_FP64_MIN_BATCH
-    end
-    return _ed_backend(device; profitable=_AUTO_DENSE_MIN_N <= N <= max_n && chunk >= min_batch)
-end
-
 function _batched_ed_gpu_chunk(N::Int, B::Int, ::Type{T}, batch_size) where {T}
     isnothing(batch_size) || return Int(min(batch_size, B))
     # Target ~128 MiB per GPU chunk so multiple work buffers fit comfortably in VRAM.
@@ -64,14 +43,12 @@ end
 
 """
     batched_eigen(H_batch::AbstractArray{<:Number,3};
-                  device=:auto, batch_size=nothing, vectors=true, nev=nothing)
+                  device=:cpu, batch_size=nothing, vectors=true, nev=nothing)
 
 Compute eigenvalues (and optionally eigenvectors) of a batch of `B` Hermitian /
 real-symmetric `N × N` matrices stored as an `(N, N, B)` array, on CPU (threaded
 LAPACK) or CUDA GPU (`cuSOLVER.syevBatched!` with automatic VRAM chunking).
-With `device=:auto`, CUDA is used when available and the matrix size, precision,
-eigenvector request and batch size per chunk meet the GPU thresholds. Use
-`:cpu` or `:gpu` to select a backend explicitly.
+The default and `device=:auto` use the CPU. Select `device=:gpu` to use CUDA.
 
 Only the lower triangle of each matrix is read. Set `nev` (`1 <= nev <= N`) to
 return only the `nev` lowest eigenpairs per batch item, reducing host memory and
@@ -82,7 +59,7 @@ Returns `(; values, vectors)` where `values` has shape `(nev, B)` (ascending) an
 """
 function batched_eigen(
     H_batch::AbstractArray{<:Number,3};
-    device=:auto,
+    device=:cpu,
     batch_size::Union{Nothing,Integer}=nothing,
     vectors::Bool=true,
     nev::Union{Nothing,Integer}=nothing,
@@ -95,18 +72,18 @@ function batched_eigen(
     isnothing(batch_size) || batch_size >= 1 || throw(ArgumentError("batch_size must be positive"))
 
     T = _normalize_batch_eltype(eltype(H_batch))
-    chunk = _batched_ed_gpu_chunk(N, B, T, batch_size)
-    ext = _dense_ed_backend(device, N, chunk, T, vectors)
+    ext = _ed_backend(device)
     if isnothing(ext)
         host = H_batch isa Array{T,3} ? H_batch : Array{T,3}(H_batch)
         return _batched_eigen_cpu(host, k_nev, vectors)
     end
+    chunk = _batched_ed_gpu_chunk(N, B, T, batch_size)
     return ext.batched_eigen_gpu(H_batch, T, chunk, k_nev, vectors)
 end
 
 """
     batched_ed(basis_ops::AbstractVector{<:AbstractMatrix}, coeffs::AbstractMatrix{<:Number};
-               device=:auto, precision=Float64, batch_size=nothing, vectors=true, nev=nothing)
+               device=:cpu, precision=Float64, batch_size=nothing, vectors=true, nev=nothing)
 
 Model-agnostic high-throughput batched exact diagonalization for any parametric
 family of Hermitian Hamiltonians expressed as a linear combination of `M` fixed
@@ -129,7 +106,7 @@ of shape `(N, nev, B)` (or `nothing` when `vectors=false`).
 function batched_ed(
     basis_ops::AbstractVector{<:AbstractMatrix},
     coeffs::AbstractMatrix{<:Number};
-    device=:auto,
+    device=:cpu,
     precision::Type{<:AbstractFloat}=Float64,
     batch_size::Union{Nothing,Integer}=nothing,
     vectors::Bool=true,
@@ -153,8 +130,7 @@ function batched_ed(
 
     raw_T = promote_type(mapreduce(eltype, promote_type, basis_ops), eltype(coeffs))
     T = _batched_ed_eltype(raw_T, precision)
-    gpu_chunk = _batched_ed_gpu_chunk(N, B, T, batch_size)
-    ext = _dense_ed_backend(device, N, gpu_chunk, T, vectors)
+    ext = _ed_backend(device)
     O_mat = Matrix{T}(undef, N * N, M)
     for m in 1:M
         O_mat[:, m] .= vec(Matrix{T}(basis_ops[m]))
@@ -162,7 +138,7 @@ function batched_ed(
     C_mat = Matrix{T}(coeffs)
 
     if isnothing(ext)
-        chunk = isnothing(batch_size) ? min(B, max(1, floor(Int, (256 * 1024 * 1024) / max(1, N * N * sizeof(T))))) : gpu_chunk
+        chunk = isnothing(batch_size) ? min(B, max(1, floor(Int, (256 * 1024 * 1024) / max(1, N * N * sizeof(T))))) : Int(min(batch_size, B))
         R = real(T)
         vals = Matrix{R}(undef, k_nev, B)
         vecs = vectors ? Array{T,3}(undef, N, k_nev, B) : nothing
@@ -178,5 +154,6 @@ function batched_ed(
         return (; values=vals, vectors=vecs)
     end
 
-    return ext.batched_ed_gpu(O_mat, C_mat, N, gpu_chunk, k_nev, vectors)
+    chunk = _batched_ed_gpu_chunk(N, B, T, batch_size)
+    return ext.batched_ed_gpu(O_mat, C_mat, N, chunk, k_nev, vectors)
 end

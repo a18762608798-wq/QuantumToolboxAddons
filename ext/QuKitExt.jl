@@ -52,7 +52,7 @@ function to_mpo(h::PauliSum; max_bond_dim::Integer=512, force_complex::Bool=fals
 end
 
 """
-    batched_dmrg(hs::AbstractVector{<:PauliSum}; device=:auto, penalty_terms=nothing,
+    batched_dmrg(hs::AbstractVector{<:PauliSum}; device=:cpu, penalty_terms=nothing,
                  max_bond_dim=512, kwargs...)
 
 Run model-agnostic CPU/CUDA GPU `batched_dmrg` directly on a batch of `QuKitCore.PauliSum` Hamiltonians.
@@ -68,7 +68,7 @@ function batched_dmrg(hs::AbstractVector{<:PauliSum};
 end
 
 """
-    solve_dmrg(h::PauliSum; device=:auto, penalty=nothing, max_bond_dim=512, kwargs...)
+    solve_dmrg(h::PauliSum; device=:cpu, penalty=nothing, max_bond_dim=512, kwargs...)
 
 Run model-agnostic CPU/CUDA GPU `solve_dmrg` directly on a single `QuKitCore.PauliSum`.
 Device selection follows the `DenseMPO` overload with a batch of one Hamiltonian.
@@ -138,13 +138,13 @@ function _paulisum_row_fn(h::PauliSum)
 end
 
 """
-    sector_map(h::PauliSum, s::Union{SpinSector,SymmetrySector}; device=:auto, precision=Float64)
+    sector_map(h::PauliSum, s::Union{SpinSector,SymmetrySector}; device=:cpu, precision=Float64)
 
 Build a CSR `SymmetryMap` for a `PauliSum` on the given sector.
 Device selection follows [`project_operator`](@ref).
 """
 function sector_map(h::PauliSum, s::Union{SpinSector,SymmetrySector};
-                    device=:auto, precision::Type{<:AbstractFloat}=Float64)
+                    device=:cpu, precision::Type{<:AbstractFloat}=Float64)
     L = s isa SpinSector ? s.L : s.spin.L
     h.nqubits == L || throw(DimensionMismatch("PauliSum nqubits $(h.nqubits) != sector L=$L"))
     row_fn, complex_op = _paulisum_row_fn(h)
@@ -152,31 +152,31 @@ function sector_map(h::PauliSum, s::Union{SpinSector,SymmetrySector};
 end
 
 """
-    sector_map(h::PauliSum; device=:auto, precision=Float64)
+    sector_map(h::PauliSum; device=:cpu, precision=Float64)
 
 Build a CSR `SymmetryMap` for a `PauliSum` on the full `2^L` space.
 Device selection follows [`project_operator`](@ref).
 """
-function sector_map(h::PauliSum; device=:auto, precision::Type{<:AbstractFloat}=Float64)
+function sector_map(h::PauliSum; device=:cpu, precision::Type{<:AbstractFloat}=Float64)
     row_fn, complex_op = _paulisum_row_fn(h)
     return project_operator(row_fn, h.nqubits; device=device, precision=precision, complex_op=complex_op)
 end
 
 """
-    low_energy(h::PauliSum, s::Union{SpinSector,SymmetrySector}; nev=1, device=:auto, kwargs...)
+    low_energy(h::PauliSum, s::Union{SpinSector,SymmetrySector}; nev=1, device=:cpu, kwargs...)
 
 Compute the lowest `nev` eigenpairs of a `PauliSum` on the given sector.
 Device selection follows [`sector_map`](@ref). Ritz vectors reside on the selected device.
 """
 function low_energy(h::PauliSum, s::Union{SpinSector,SymmetrySector};
-                    nev::Integer=1, device=:auto, precision::Type{<:AbstractFloat}=Float64,
+                    nev::Integer=1, device=:cpu, precision::Type{<:AbstractFloat}=Float64,
                     tol::Real=1e-11, maxiter::Integer=100, rng=Random.default_rng())
     a = sector_map(h, s; device=device, precision=precision)
     return low_energy(a, s; device, nev, tol, maxiter, rng)
 end
 
 """
-    low_energy(h::PauliSum; down=nothing, symmetries=nothing, nev=1, device=:auto,
+    low_energy(h::PauliSum; down=nothing, symmetries=nothing, nev=1, device=:cpu,
                precision=Float64, tol=1e-11, maxiter=100, rng=Random.default_rng())
 
 Model-agnostic low-energy ED for any `QuKitCore.PauliSum` on CPU or CUDA GPU:
@@ -190,7 +190,7 @@ Device selection follows [`sector_map`](@ref). Ritz vectors reside on the select
 function low_energy(h::PauliSum;
                     down::Union{Nothing,Integer}=nothing,
                     symmetries::Union{Nothing,AbstractVector{<:DiscreteSymmetry}}=nothing,
-                    nev::Integer=1, device=:auto, precision::Type{<:AbstractFloat}=Float64,
+                    nev::Integer=1, device=:cpu, precision::Type{<:AbstractFloat}=Float64,
                     tol::Real=1e-11, maxiter::Integer=100, rng=Random.default_rng())
     if !isnothing(symmetries)
         d = isnothing(down) ? (h.nqubits ÷ 2) : Int(down)
@@ -219,20 +219,20 @@ end
 
 """
     batched_ed(basis_ops::AbstractVector{<:PauliSum}, coeffs::AbstractMatrix{<:Number};
-               sector=nothing, device=:auto, precision=Float64, batch_size=nothing,
+               sector=nothing, device=:cpu, precision=Float64, batch_size=nothing,
                vectors=true, nev=nothing)
 
 High-throughput batched dense ED directly from a basis of `QuKitCore.PauliSum`
 operators (optionally projected onto a `SpinSector` or `SymmetrySector`) and an
 `(M, B)` coefficient matrix, on CPU or CUDA GPU.
-The basis matrices are built on the CPU. `device=:auto` uses the same
-matrix-size and batch-size thresholds as the dense overload.
+The basis matrices are built on the CPU. Device selection for diagonalization
+follows the dense overload of [`batched_ed`](@ref).
 """
 function batched_ed(
     basis_ops::AbstractVector{<:PauliSum},
     coeffs::AbstractMatrix{<:Number};
     sector::Union{Nothing,SpinSector,SymmetrySector}=nothing,
-    device=:auto,
+    device=:cpu,
     precision::Type{<:AbstractFloat}=Float64,
     batch_size::Union{Nothing,Integer}=nothing,
     vectors::Bool=true,

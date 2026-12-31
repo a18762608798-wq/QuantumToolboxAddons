@@ -58,24 +58,20 @@ struct SectorMap{S,T}
 end
 Base.size(a::SectorMap) = (length(a.sector),length(a.sector))
 
-# Conservative crossover on the benchmark workstation. See benchmark/device.jl.
-const _AUTO_MATRIX_FREE_MIN_N = 48_000
-
-_ed_backend(device; profitable=false) = _cuda_backend(device, :EDCUDAExt, profitable)
+_ed_backend(device) = _cuda_backend(device, :EDCUDAExt)
 
 """
-    sector_map(h::XXZChain, s::SpinSector=spin_sector(h.L); device=:auto, precision=Float64)
+    sector_map(h::XXZChain, s::SpinSector=spin_sector(h.L); device=:cpu, precision=Float64)
 
-Build a matrix-free operator on a fixed number-of-down-spins sector. With
-`device=:auto`, CUDA is used for large sectors when a functional CUDA extension
-is loaded. Use `:cpu` or `:gpu` to select a backend explicitly. A host vector
-produces a host result. For repeated GPU products, pass a CUDA vector to
-keep the result on the GPU.
+Build a matrix-free operator on a fixed number-of-down-spins sector. The
+default and `device=:auto` use the CPU. Select `device=:gpu` to use CUDA.
+A host vector produces a host result. For repeated GPU products, pass a
+CUDA vector to keep the result on the GPU.
 """
-function sector_map(h::XXZChain,s::SpinSector=spin_sector(h.L); device=:auto, precision=Float64)
+function sector_map(h::XXZChain,s::SpinSector=spin_sector(h.L); device=:cpu, precision=Float64)
     s.L==h.L || throw(DimensionMismatch("sector width"))
     precision in (Float32,Float64) || throw(ArgumentError("expected Float32 or Float64"))
-    ext = _ed_backend(device; profitable=length(s) >= _AUTO_MATRIX_FREE_MIN_N)
+    ext = _ed_backend(device)
     s = isnothing(ext) ? _host_sector(s) : ext.upload(s)
     SectorMap(s, precision(1-h.s),precision(h.s),precision(2exp(-h.delta)),precision(exp(h.delta)))
 end
@@ -126,13 +122,13 @@ end
 Base.:*(a::SectorMap,v::AbstractVector) = a(v)
 
 """
-    low_energy(h::XXZChain; down=h.L÷2, nev=1, device=:auto, tol=1e-11,
+    low_energy(h::XXZChain; down=h.L÷2, nev=1, device=:cpu, tol=1e-11,
                maxiter=100, rng=Random.default_rng(), max_states=50_000_000)
 
 Compute Krylov low-energy Ritz pairs in a fixed number-of-down-spins sector.
-`device=:auto` follows [`sector_map`](@ref). Ritz vectors reside on the selected device.
+Device selection follows [`sector_map`](@ref). Ritz vectors reside on the selected device.
 """
-function low_energy(h::XXZChain;down=h.L÷2, nev=1,device=:auto,tol=1e-11,
+function low_energy(h::XXZChain;down=h.L÷2, nev=1,device=:cpu,tol=1e-11,
                     maxiter=100, rng=Random.default_rng(),max_states=50_000_000)
     s = spin_sector(h.L,down;max_states)
     1 <= nev <= length(s) || throw(ArgumentError("invalid eigenvalue count"))

@@ -23,7 +23,7 @@ function (a::SectorMap)(v::CuVector)
     return out
 end
 
-# Preserve the host-vector interface when an automatic map is GPU-resident.
+# Preserve the host-vector interface for a map explicitly placed on the GPU.
 (a::SectorMap{<:SpinSector{<:CuVector}})(v::Vector) = Array(a(CuVector(v)))
 
 upload(a::SymmetryMap) = a.rowptr isa CuVector ? a :

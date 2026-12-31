@@ -419,8 +419,11 @@ end
             ed = Base.get_extension(QuantumToolboxAddons, :EDCUDAExt)
             cuda_available = !isnothing(ed) && ed.is_functional()
             for run in cases
-                @test run() ≈ run(; device=:cpu)
-                @test run(; device=:auto) isa Union{Array,Number}
+                cpu = run(; device=:cpu)
+                for result in (run(), run(; device=:auto))
+                    @test result isa Union{Array,Number}
+                    @test result ≈ cpu
+                end
                 @test_throws ArgumentError run(; device=:invalid)
                 if !cuda_available
                     @test_throws ArgumentError run(; device=:gpu)
@@ -428,21 +431,24 @@ end
             end
 
             if cuda_available
-                N, B = 16, 128
-                @test QuantumToolboxAddons._dense_ed_backend(:auto, N, B, Float64, true) === ed
-                coeffs = ones(1, B)
-                auto = batched_ed([h], coeffs; nev=2)
-                @test auto.values ≈ batched_ed([h], coeffs; nev=2, device=:gpu).values
-                @test auto.values ≈ batched_ed([h], coeffs; nev=2, device=:cpu).values
+                coeffs = ones(1, 128)
+                cpu = batched_ed([h], coeffs; nev=2, device=:cpu)
+                @test batched_ed([h], coeffs; nev=2) == cpu
+                @test batched_ed([h], coeffs; nev=2, device=:auto) == cpu
+                @test batched_ed([h], coeffs; nev=2, device=:gpu).values ≈ cpu.values
 
                 L = 17
                 labels = ["I"^(j - 1) * "X" * "I"^(L - j) for j in 1:8]
                 large = PauliSum(labels, fill(-1.0, length(labels)))
-                a = sector_map(large)
-                @test !(a.rowptr isa Vector)
-                res = low_energy(large; rng=Xoshiro(7))
-                @test !(only(res.vectors) isa Vector)
-                @test res.energies ≈ low_energy(large; device=:cpu, rng=Xoshiro(7)).energies
+                @test sector_map(large; device=:gpu).rowptr isa ed.CuVector
+                gpu = low_energy(large; device=:gpu, rng=Xoshiro(7))
+                @test only(gpu.vectors) isa ed.CuVector
+                for kwargs in ((;), (; device=:auto))
+                    @test sector_map(large; kwargs...).rowptr isa Vector
+                    res = low_energy(large; kwargs..., rng=Xoshiro(7))
+                    @test only(res.vectors) isa Vector
+                    @test res.energies ≈ gpu.energies
+                end
             end
         end
 
