@@ -397,4 +397,74 @@ end
         @test qmat(quantum_object(h_chain)) ≈ qmat(qo_xxz) atol=1e-12
         @test low_energy(chain).energies[1] ≈ res.energies[1] atol=1e-10
     end
+
+    @testset "QuKitExt model-agnostic PauliSum DMRG & ED" begin
+        # 1. Non-U(1) TFIM via PauliSum -> native DenseMPO, batched_dmrg, and full-space low_energy
+        L = 8
+        hs = [0.4, 1.0, 1.6]
+        ps_tfim = map(hs) do h
+            labels = String[]
+            coeffs = Float64[]
+            for j in 1:(L - 1)
+                push!(labels, "I"^(j - 1) * "ZZ" * "I"^(L - j - 1))
+                push!(coeffs, -1.0)
+            end
+            for j in 1:L
+                push!(labels, "I"^(j - 1) * "X" * "I"^(L - j))
+                push!(coeffs, -h)
+            end
+            PauliSum(labels, coeffs)
+        end
+        mpo0 = to_mpo(ps_tfim[2])
+        @test mpo0 isa DenseMPO{Float64}
+        @test dense_matrix(mpo0) ≈ real.(qmat(quantum_object(ps_tfim[2]))) atol=1e-12
+
+        dmrg_tfim = batched_dmrg(ps_tfim; chi=16, sweeps_fp32=2, sweeps_fp64=4, krylov_dim=10, seed=7)
+        for (k, h) in enumerate(hs)
+            ed_full = low_energy(ps_tfim[k]; nev=2, tol=1e-11, rng=Xoshiro(11))
+            @test abs(dmrg_tfim.energies[k] - ed_full.energies[1]) < 1e-10
+            @test abs(ed_full.energies[1] - ising_ground_energy(L; J=1.0, field=h)) < 1e-10
+        end
+
+        # 2. Complex DM spin chain via PauliSum -> complex DenseMPO, dmrg (nstates=2), and SpinSector ED
+        L2 = 6
+        labels_dm = String[]
+        coeffs_dm = Float64[]
+        for j in 1:(L2 - 1)
+            pref, suf = "I"^(j - 1), "I"^(L2 - j - 1)
+            append!(labels_dm, [pref * "XX" * suf, pref * "YY" * suf, pref * "ZZ" * suf,
+                                pref * "XY" * suf, pref * "YX" * suf])
+            append!(coeffs_dm, [1.0, 1.0, 0.6, 0.5, -0.5])
+        end
+        ps_dm = PauliSum(labels_dm, coeffs_dm)
+        mpo_dm = to_mpo(ps_dm)
+        @test mpo_dm isa DenseMPO{ComplexF64}
+        @test dense_matrix(mpo_dm) ≈ qmat(quantum_object(ps_dm)) atol=1e-12
+
+        ed_dm_sec = low_energy(ps_dm; down=3, nev=2, tol=1e-11, rng=Xoshiro(19))
+        ed_dm_full = low_energy(ps_dm; nev=2, tol=1e-11, rng=Xoshiro(19))
+        dmrg_dm = solve_dmrg(ps_dm; chi=16, sweeps_fp32=2, sweeps_fp64=6, krylov_dim=12, nstates=2, ortho_weight=40.0, seed=23)
+        @test dmrg_dm.energies ≈ ed_dm_full.energies atol=1e-9
+        @test ed_dm_sec.energies[1] ≈ ed_dm_full.energies[1] atol=1e-10
+
+        # 3. SymmetrySector ED directly from PauliSum (J1-J2 Heisenberg with spin_flip + spatial_reflection)
+        L3 = 8
+        labels_j12 = String[]
+        coeffs_j12 = Float64[]
+        for j in 1:(L3 - 1), ax in ("XX", "YY", "ZZ")
+            push!(labels_j12, "I"^(j - 1) * ax * "I"^(L3 - j - 1))
+            push!(coeffs_j12, 1.0)
+        end
+        for j in 1:(L3 - 2), ax in ("X", "Y", "Z")
+            push!(labels_j12, "I"^(j - 1) * ax * "I" * ax * "I"^(L3 - j - 2))
+            push!(coeffs_j12, 0.35)
+        end
+        ps_j12 = PauliSum(labels_j12, coeffs_j12)
+        ed_j12_spin = low_energy(ps_j12; down=4, nev=1, tol=1e-11, rng=Xoshiro(5))
+        ed_j12_sym = low_energy(ps_j12; down=4, symmetries=[spin_flip(L3; parity=1), spatial_reflection(L3; parity=1)],
+                                nev=2, tol=1e-11, rng=Xoshiro(5))
+        @test abs(ed_j12_sym.energies[1] - ed_j12_spin.energies[1]) < 1e-10
+        dmrg_j12 = solve_dmrg(ps_j12; chi=24, sweeps_fp32=2, sweeps_fp64=6, krylov_dim=12, seed=5)
+        @test abs(dmrg_j12.energy - ed_j12_spin.energies[1]) < 1e-9
+    end
 end

@@ -1,0 +1,236 @@
+using LinearAlgebra, Random, Test
+using QuantumToolboxAddons
+
+const _MPO_TEST_DEVICE = isdefined(Main, :CUDA) ? :gpu : :cpu
+
+function _kron_pauli_matrix(L::Int, terms)
+    mats = Dict(
+        'I' => ComplexF64[1 0; 0 1],
+        'X' => ComplexF64[0 1; 1 0],
+        'Y' => ComplexF64[0 -im; im 0],
+        'Z' => ComplexF64[1 0; 0 -1],
+    )
+    H = zeros(ComplexF64, 1 << L, 1 << L)
+    for (label, coeff) in terms
+        M = mats[label[1]]
+        for q in 2:L
+            M = kron(M, mats[label[q]])
+        end
+        H .+= ComplexF64(coeff) .* M
+    end
+    return H
+end
+
+function _tfim_terms(L::Int; J::Real=1.0, h::Real=1.0)
+    terms = Tuple{String,Float64}[]
+    for j in 1:(L - 1)
+        push!(terms, ("I"^(j - 1) * "ZZ" * "I"^(L - j - 1), -Float64(J)))
+    end
+    for j in 1:L
+        push!(terms, ("I"^(j - 1) * "X" * "I"^(L - j), -Float64(h)))
+    end
+    return terms
+end
+
+function _chiral_dm_terms(L::Int; J::Real=1.0, D::Real=0.6, hy::Real=0.25, hz::Real=0.15)
+    terms = Tuple{String,Float64}[]
+    for j in 1:(L - 1)
+        pref = "I"^(j - 1)
+        suf = "I"^(L - j - 1)
+        push!(terms, (pref * "XX" * suf, Float64(J)))
+        push!(terms, (pref * "YY" * suf, Float64(J)))
+        push!(terms, (pref * "ZZ" * suf, 0.8 * Float64(J)))
+        # Dzyaloshinskii-Moriya interaction: D * (X_j Y_{j+1} - Y_j X_{j+1}) (genuinely complex!)
+        push!(terms, (pref * "XY" * suf, Float64(D)))
+        push!(terms, (pref * "YX" * suf, -Float64(D)))
+    end
+    for j in 1:L
+        push!(terms, ("I"^(j - 1) * "Y" * "I"^(L - j), Float64(hy)))
+        push!(terms, ("I"^(j - 1) * "Z" * "I"^(L - j), Float64(hz) * (isodd(j) ? 1.0 : -1.0)))
+    end
+    return terms
+end
+
+function _spin1_heisenberg_mpo(L::Int; J::Real=1.0, D::Real=0.2)
+    # Spin-1 (d=3) Heisenberg + single-ion anisotropy: J ∑ S_i·S_{i+1} + D ∑ (S_i^z)^2
+    Id3 = Matrix{Float64}(I, 3, 3)
+    Sz = Float64[1 0 0; 0 0 0; 0 0 -1]
+    Sp = Float64[0 sqrt(2) 0; 0 0 sqrt(2); 0 0 0]
+    Sm = transpose(Sp)
+    Sz2 = Sz * Sz
+    tensors = Vector{Array{Float64,4}}(undef, L)
+    for i in 1:L
+        W = zeros(Float64, 5, 3, 3, 5)
+        W[1, :, :, 1] .= Id3
+        W[5, :, :, 5] .= Id3
+        W[1, :, :, 5] .= Float64(D) .* Sz2
+        if i < L
+            W[1, :, :, 2] .= (0.5 * Float64(J)) .* Sp
+            W[1, :, :, 3] .= (0.5 * Float64(J)) .* Sm
+            W[1, :, :, 4] .= Float64(J) .* Sz
+        end
+        W[2, :, :, 5] .= Sm
+        W[3, :, :, 5] .= Sp
+        W[4, :, :, 5] .= Sz
+        left = i == 1 ? (1:1) : (1:5)
+        right = i == L ? (5:5) : (1:5)
+        tensors[i] = copy(W[left, :, :, right])
+    end
+    return DenseMPO(tensors)
+end
+
+@testset "Model-agnostic DenseMPO & pauli_mpo" begin
+    # 1. Real auto-detection with even-Y multi-body terms (Y⊗Y and Y⊗Y⊗Y⊗Y)
+    terms_even_y = [
+        ("XXII", 1.2), ("YYII", 1.2), ("ZZII", -0.5),
+        ("IIYY", 0.7), ("YYYY", -0.4), ("ZIZI", 0.3),
+    ]
+    mpo_real = pauli_mpo(4, terms_even_y)
+    @test eltype(mpo_real) === Float64
+    @test dense_matrix(mpo_real) ≈ real.(_kron_pauli_matrix(4, terms_even_y)) atol=1e-13
+
+    # 2. Complex auto-detection for odd-Y (DM + Y field)
+    terms_dm = _chiral_dm_terms(4; D=0.7, hy=0.3)
+    mpo_cplx = pauli_mpo(4, terms_dm)
+    @test eltype(mpo_cplx) === ComplexF64
+    H_dm = _kron_pauli_matrix(4, terms_dm)
+    @test dense_matrix(mpo_cplx) ≈ H_dm atol=1e-13
+    @test ishermitian(dense_matrix(mpo_cplx))
+
+    # 3. Algebraic add_mpo / scale_mpo and to_mpo(::XXZChain)
+    m1 = pauli_mpo(4, [("ZZII", 1.0), ("IIXX", -0.5)])
+    m2 = pauli_mpo(4, [("IZZI", 0.4), ("XYYI", 0.3)])
+    @test dense_matrix(2.5 * m1 + m2) ≈ 2.5 * dense_matrix(m1) + dense_matrix(m2) atol=1e-13
+    m_xxz = to_mpo(XXZChain(6, 0.35; delta=-1.2))
+    @test eltype(m_xxz) === Float64
+    @test maximum(bond_dims(m_xxz)) == 5
+end
+
+@testset "Model-agnostic batched_dmrg ($(_MPO_TEST_DEVICE))" begin
+    dev = _MPO_TEST_DEVICE
+
+    # 1. Batched TFIM (non-U(1), varying transverse field h)
+    L = 8
+    hs = [0.3, 1.0, 1.8]
+    mpos_tfim = [pauli_mpo(L, _tfim_terms(L; J=1.0, h=h)) for h in hs]
+    res_tfim = batched_dmrg(mpos_tfim; chi=16, device=dev, sweeps_fp32=2, sweeps_fp64=4, krylov_dim=10, seed=17)
+    for (k, h) in enumerate(hs)
+        exact = ising_ground_energy(L; J=1.0, field=h)
+        @test abs(res_tfim.energies[k] - exact) < 1e-10
+        st = [Array(res_tfim.tensors[i][:, :, :, k]) for i in 1:L]
+        @test abs(mpo_expectation(st, mpos_tfim[k]) - res_tfim.energies[k]) < 1e-11
+    end
+
+    # 2. Complex chiral DM spin chain (ComplexF32 -> ComplexF64 mixed precision + excited states)
+    L_dm = 6
+    ds = [0.4, 0.9]
+    mpos_dm = [pauli_mpo(L_dm, _chiral_dm_terms(L_dm; D=d, hy=0.25, hz=0.15)) for d in ds]
+    @test all(m -> eltype(m) === ComplexF64, mpos_dm)
+    res_dm = batched_dmrg(mpos_dm; chi=16, device=dev, sweeps_fp32=2, sweeps_fp64=6,
+                          krylov_dim=12, nstates=2, ortho_weight=40.0, seed=29)
+    for (k, d) in enumerate(ds)
+        evals = eigvals(Hermitian(dense_matrix(mpos_dm[k])))
+        @test abs(res_dm.energies[1, k] - evals[1]) < 1e-9
+        @test abs(res_dm.energies[2, k] - evals[2]) < 1e-8
+        @test res_dm.overlaps[1, 2, k] < 1e-7
+        st0 = [Array(res_dm.tensors[1][i][:, :, :, k]) for i in 1:L_dm]
+        st1 = [Array(res_dm.tensors[2][i][:, :, :, k]) for i in 1:L_dm]
+        @test abs(real(mpo_expectation(st0, mpos_dm[k])) - res_dm.energies[1, k]) < 1e-10
+        @test abs(real(mpo_expectation(st1, mpos_dm[k])) - res_dm.energies[2, k]) < 1e-10
+    end
+
+    # 3. Arbitrary local physical dimension d = 3 (Spin-1 Heisenberg chain)
+    mpo_s1 = _spin1_heisenberg_mpo(5; J=1.0, D=0.3)
+    H_s1 = dense_matrix(mpo_s1)
+    evals_s1 = eigvals(Hermitian(H_s1))
+    res_s1 = solve_dmrg(mpo_s1; chi=27, device=dev, sweeps_fp32=2, sweeps_fp64=6, krylov_dim=12, nstates=2, ortho_weight=30.0, seed=31)
+    @test abs(res_s1.energies[1] - evals_s1[1]) < 1e-9
+    @test abs(res_s1.energies[2] - evals_s1[2]) < 1e-8
+    @test res_s1.overlaps[1, 2] < 1e-7
+
+    # 4. Penalty MPO excluded from returned physical energy
+    m_phys = to_mpo(XXZChain(6, 0.4; delta=-1.5))
+    # Penalty = 10 * (Z_1 + ... + Z_6)^2 built via pauli_mpo
+    z_terms = Tuple{String,Float64}[]
+    for i in 1:6, j in 1:6
+        if i == j
+            push!(z_terms, ("I"^6, 10.0))
+        else
+            a, b = minmax(i, j)
+            push!(z_terms, ("I"^(a - 1) * "Z" * "I"^(b - a - 1) * "Z" * "I"^(6 - b), 10.0))
+        end
+    end
+    m_pen = pauli_mpo(6, z_terms)
+    res_pen = solve_dmrg(m_phys; penalty_mpo=m_pen, chi=16, device=dev, sweeps_fp32=2, sweeps_fp64=6, seed=41)
+    ed_sz0 = low_energy(XXZChain(6, 0.4; delta=-1.5); down=3, nev=1).energies[1]
+    @test abs(res_pen.energy - ed_sz0) < 1e-10
+end
+
+@testset "Model-agnostic CSR ED on SpinSector & full space ($(_MPO_TEST_DEVICE))" begin
+    dev = _MPO_TEST_DEVICE
+
+    # 1. Full 2^L space: TFIM (non-U(1))
+    L = 8
+    H_tfim_dense = _kron_pauli_matrix(L, _tfim_terms(L; J=1.0, h=0.75))
+    tfim_row = function (word::UInt64)
+        out = Tuple{UInt64,Float64}[]
+        diag = 0.0
+        for j in 1:(L - 1)
+            b1 = (word >> (L - j)) & UInt64(1)
+            b2 = (word >> (L - j - 1)) & UInt64(1)
+            diag += (b1 == b2) ? -1.0 : 1.0
+        end
+        push!(out, (word, diag))
+        for j in 1:L
+            push!(out, (word ⊻ (UInt64(1) << (L - j)), -0.75))
+        end
+        return out
+    end
+    a_full = project_operator(tfim_row, L; device=dev)
+    res_full = low_energy(a_full; nev=3, tol=1e-11, rng=Xoshiro(13))
+    evals_tfim = eigvals(Hermitian(H_tfim_dense))
+    @test res_full.energies ≈ evals_tfim[1:3] atol=1e-10
+    @test all(<(1e-9), res_full.residuals)
+
+    # 2. SpinSector: complex J1-J2 + DM-z (S_z conserving complex Hamiltonian: i(S+_j S-_{j+1} - S-_j S+_{j+1}))
+    L2 = 8
+    sec = spin_sector(L2, 4)
+    # Build exact reference on SpinSector
+    dmz_terms = Tuple{String,Float64}[]
+    for j in 1:(L2 - 1)
+        pref, suf = "I"^(j - 1), "I"^(L2 - j - 1)
+        push!(dmz_terms, (pref * "XX" * suf, 1.0))
+        push!(dmz_terms, (pref * "YY" * suf, 1.0))
+        push!(dmz_terms, (pref * "ZZ" * suf, 0.5))
+        push!(dmz_terms, (pref * "XY" * suf, 0.45))
+        push!(dmz_terms, (pref * "YX" * suf, -0.45))
+    end
+    H_full = _kron_pauli_matrix(L2, dmz_terms)
+    idx = [Int(w) + 1 for w in sec.states]
+    evals_sec = eigvals(Hermitian(H_full[idx, idx]))
+
+    dmz_row = function (word::UInt64)
+        out = Tuple{UInt64,ComplexF64}[]
+        diag = 0.0
+        for j in 1:(L2 - 1)
+            sh1, sh2 = L2 - j, L2 - j - 1
+            b1 = (word >> sh1) & UInt64(1)
+            b2 = (word >> sh2) & UInt64(1)
+            if b1 == b2
+                diag += 0.5
+            else
+                diag -= 0.5
+                dest = word ⊻ ((UInt64(1) << sh1) | (UInt64(1) << sh2))
+                # ⟨01| (XX+YY + 0.45(XY-YX)) |10⟩ = 2 + 0.9im; ⟨10| ... |01⟩ = 2 - 0.9im
+                coeff = (b1 == 0 && b2 == 1) ? (2.0 + 0.9im) : (2.0 - 0.9im)
+                push!(out, (dest, coeff))
+            end
+        end
+        push!(out, (word, ComplexF64(diag)))
+        return out
+    end
+    a_sec = project_operator(dmz_row, sec; device=dev, complex_op=true)
+    res_sec = low_energy(a_sec, sec; nev=2, tol=1e-11, rng=Xoshiro(17))
+    @test res_sec.energies ≈ evals_sec[1:2] atol=1e-10
+    @test all(<(1e-9), res_sec.residuals)
+end

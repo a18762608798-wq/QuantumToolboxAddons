@@ -12,6 +12,7 @@ CUDA.allowscalar(false)
     include("../test/symmetry.jl")
     include("../test/mps_reference.jl")
     include("../test/excited.jl")
+    include("../test/mpo_general.jl")
 
     @testset "Matrix-free ED (CUDA)" begin
         @test !isnothing(Base.get_extension(QuantumToolboxAddons, :EDCUDAExt))

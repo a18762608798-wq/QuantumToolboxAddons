@@ -6,8 +6,8 @@
 
 | 模块 | 导出接口 | 说明 |
 | --- | --- | --- |
-| 批量混合精度 DMRG | `batched_dmrg` | 跨参数批量双站点基态与激发态 DMRG，支持 `FP32` 预热 + `FP64` 精修、强键单重态初始化（`initial=:dimers`）及对称性偏置/惩罚（`xbias`、`zpenalty`）；GPU 路径使用 cuBLAS strided batched GEMM 与 cuSOLVER `syevBatched!` |
-| 精确对角化（ED） | `XXZChain`, `spin_sector`, `symmetry_sector`, `DiscreteSymmetry`, `spin_flip`, `spatial_reflection`, `translation`, `site_permutation`, `discrete_symmetry`, `project_operator`, `expand_state`, `project_state`, `sector_map`, `low_energy` | 固定磁化扇区 Lin-table 算符，以及通用阿贝尔离散对称群投影（支持任意磁化扇区、实/复特征标、动量 $k$、自定义比特置换及任意哈密顿量 CSR 投影）。均支持 CPU 与 CUDA GPU 求解 |
+| 批量混合精度 DMRG | `batched_dmrg`, `solve_dmrg`, `DenseMPO`, `pauli_mpo`, `add_mpo`, `scale_mpo`, `dense_matrix`, `mpo_expectation` | 模型无关的批量双站点基态与激发态 DMRG，原生支持任意实/复 `DenseMPO`、任意局部物理维数 $d$、`pauli_mpo` 无损压缩构造及 `QuKitCore.PauliSum` 直接求解；支持 `FP32`/`ComplexF32` 预热 + `FP64`/`ComplexF64` 精修、外部惩罚 MPO 与正交激发态；GPU 路径使用 cuBLAS strided batched GEMM 与 cuSOLVER `syevBatched!` |
+| 精确对角化（ED） | `XXZChain`, `spin_sector`, `symmetry_sector`, `DiscreteSymmetry`, `spin_flip`, `spatial_reflection`, `translation`, `site_permutation`, `discrete_symmetry`, `project_operator`, `expand_state`, `project_state`, `sector_map`, `low_energy` | 通用 CSR 精确对角化（全 $2^L$ 空间、固定磁化 `SpinSector`、任意阿贝尔离散对称群 `SymmetrySector`），支持任意 bitstring 行函数、稠密矩阵或 `QuKitCore.PauliSum`（含实/复算符与非 $U(1)$ 模型），CPU 与 CUDA GPU 全支持 |
 | 约化密度矩阵 | `reduced_density_matrix` | 从全态矢量或固定磁化扇区直接对其余格点求偏迹 |
 | 解析基准 | `ising_ground_energy` | 开边界横场 Ising 链精确基态能量（Jordan-Wigner / 双对角奇异值分解） |
 | 生态互转（弱依赖） | `pauli_sum`, `quantum_object`, `to_mpo`, `to_mps` | 在 `XXZChain` / `QuKitCore.PauliSum`、`QuantumToolbox.QuantumObject`、`ITensorMPS.MPO` / `MPS` 间无损互转 |
@@ -20,7 +20,7 @@
 | --- | --- | --- |
 | `DMRGCUDAExt` | `CUDA` | `batched_dmrg(...; device=:gpu)` 批量 GPU 双站点 DMRG |
 | `EDCUDAExt` | `CUDA` | `sector_map` / `low_energy(...; device=:gpu)` GPU 无矩阵 $Hv$ |
-| `QuKitExt` | `QuKitCore` | `pauli_sum(::XXZChain)` |
+| `QuKitExt` | `QuKitCore` | `pauli_sum(::XXZChain)`；`to_mpo(::PauliSum)` 原生 `DenseMPO`；任意 `PauliSum` 的 `batched_dmrg`/`solve_dmrg` 与全空间/`SpinSector`/`SymmetrySector` `sector_map`/`low_energy`（CPU + GPU） |
 | `QuantumToolboxExt` | `QuKitCore`, `QuantumToolbox` | `quantum_object(::PauliSum)` ↔ `pauli_sum(::QuantumObject)` |
 | `ITensorsExt` | `ITensors`, `ITensorMPS` | `to_mps(tensors, sites)` |
 | `PauliMPOExt` | `QuKitCore`, `ITensors`, `ITensorMPS` | `to_mpo(::PauliSum, sites)` ↔ `pauli_sum(::MPO)` |
@@ -44,12 +44,22 @@ rho = reduced_density_matrix(expand_state(projected.vectors[1], sec), sec.spin, 
 # op = project_operator(H_or_row_fn, pbc_sec; device=:gpu)
 # res = low_energy(op, pbc_sec; nev=2)
 
-# 2. 跨参数求基态和第一激发态（CPU）
+# 2. 模型无关的通用 MPO / PauliSum DMRG 与 ED（支持实数、复数与任意局部维数）
+mpos = [pauli_mpo(8, [("ZZIIIIII", -1.0), ("IZZIIIII", -1.0), ("XIIIIIII", -h)]) for h in (0.4, 1.0)]
+res_gen = batched_dmrg(mpos; chi=32, device=:cpu, sweeps_fp32=2, sweeps_fp64=4)
+
+# 加载 QuKitCore 后可直接传任意 PauliSum（自动识别实/复类型，CPU/GPU 通用）：
+# using QuKitCore
+# res_ps = batched_dmrg([H1, H2]; chi=32, device=:gpu, nstates=2, ortho_weight=20.0)
+# ed_ps  = low_energy(H1; nev=2, device=:gpu)                       # 全空间（含非 U(1) 模型）
+# ed_sec = low_energy(H1; down=4, symmetries=[spin_flip(8)], nev=2) # 任意对称扇区
+
+# 3. 预设模型便捷入口（交替键 XXZ 链）
 dmrg = batched_dmrg(12, [0.2, 0.5, 0.8]; chi=32, nstates=2, ortho_weight=20.0,
                     sweeps_fp32=2, sweeps_fp64=4, krylov_dim=24)
 gaps = dmrg.energies[2, :] - dmrg.energies[1, :]
 
-# 3. 启用 GPU（在 gpu/ 环境下加载 CUDA）
+# 4. 启用 GPU（在 gpu/ 环境下加载 CUDA）
 # using CUDA
 # dmrg_gpu = batched_dmrg(32, range(0.01, 0.99; length=99);
 #                         chi=96, device=:gpu, sweeps_fp32=4, sweeps_fp64=4,

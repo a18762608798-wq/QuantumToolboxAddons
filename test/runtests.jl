@@ -6,4 +6,5 @@ using Test
     include("symmetry.jl")
     include("density.jl")
     include("excited.jl")
+    include("mpo_general.jl")
 end

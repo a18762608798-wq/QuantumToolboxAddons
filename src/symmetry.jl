@@ -379,6 +379,7 @@ struct SymmetryMap{P,I,V}
 end
 
 Base.size(a::SymmetryMap) = (length(a.rowptr) - 1, length(a.rowptr) - 1)
+Base.size(a::SymmetryMap, dim::Integer) = dim in (1, 2) ? (length(a.rowptr) - 1) : 1
 Base.eltype(a::SymmetryMap) = eltype(a.nzval)
 
 @inline function _symmetry_csr_row(i, v, rowptr, colval, nzval)
@@ -441,8 +442,10 @@ function project_operator(
     for (i, word) in enumerate(s.representatives)
         empty!(acc)
         di = Float64(s.orbit_sizes[i])
+        down = s.spin.down
         for (dest_word, coeff) in row_entries(word)
             iszero(coeff) && continue
+            count_ones(dest_word) == down || continue
             sidx = _spin_index(s.spin, dest_word)
             col = s.orbit_indices[sidx]
             iszero(col) && continue
@@ -491,6 +494,104 @@ function project_operator(
         return out
     end
     return project_operator(row_fn, s; device, precision, complex_op=(eltype(H) <: Complex))
+end
+
+"""
+    project_operator(row_entries, s::SpinSector; device=:cpu, precision=Float64, complex_op=false) -> SymmetryMap
+
+Build a CSR linear operator `SymmetryMap` on `s::SpinSector` from an arbitrary
+bitstring row function `row_entries(word::UInt64)` returning `(dest_word, coeff)` pairs
+(`⟨word | H | dest_word⟩ = coeff`). Entries leaving the `s.down` magnetization sector are ignored.
+"""
+function project_operator(
+    row_entries,
+    s::SpinSector;
+    device::Symbol=:cpu,
+    precision::Type{<:AbstractFloat}=Float64,
+    complex_op::Bool=false,
+)
+    precision in (Float32, Float64) || throw(ArgumentError("expected Float32 or Float64"))
+    ext = _ed_backend(device)
+    T = complex_op ? Complex{precision} : precision
+    n = length(s)
+    down = s.down
+    rowptr = Vector{Int32}(undef, n + 1)
+    colval = Int32[]
+    nzval = T[]
+    acc = Dict{Int32,ComplexF64}()
+    rowptr[1] = Int32(1)
+
+    for (i, word) in enumerate(s.states)
+        empty!(acc)
+        for (dest_word, coeff) in row_entries(word)
+            iszero(coeff) && continue
+            count_ones(dest_word) == down || continue
+            col = Int32(_spin_index(s, dest_word))
+            acc[col] = get(acc, col, 0.0im) + ComplexF64(coeff)
+        end
+        if !isempty(acc)
+            cols = sort!(collect(keys(acc)))
+            for col in cols
+                val = acc[col]
+                abs(val) <= 1e-14 && continue
+                push!(colval, col)
+                push!(nzval, T <: Real ? precision(real(val)) : T(val))
+            end
+        end
+        rowptr[i + 1] = Int32(length(colval) + 1)
+    end
+    a = SymmetryMap(rowptr, colval, nzval)
+    return isnothing(ext) ? a : ext.upload(a)
+end
+
+"""
+    project_operator(row_entries, L::Integer; device=:cpu, precision=Float64, complex_op=false) -> SymmetryMap
+
+Build a CSR linear operator `SymmetryMap` on the full `2^L` computational basis
+(big-endian, site 1 = bit `L-1`) from an arbitrary bitstring row function
+`row_entries(word::UInt64)` returning `(dest_word, coeff)` pairs.
+"""
+function project_operator(
+    row_entries,
+    L::Integer;
+    device::Symbol=:cpu,
+    precision::Type{<:AbstractFloat}=Float64,
+    complex_op::Bool=false,
+)
+    1 <= L <= 24 || throw(ArgumentError("full-space CSR operator requires 1 <= L <= 24, got $L"))
+    precision in (Float32, Float64) || throw(ArgumentError("expected Float32 or Float64"))
+    ext = _ed_backend(device)
+    T = complex_op ? Complex{precision} : precision
+    n = 1 << Int(L)
+    mask = (UInt64(1) << Int(L)) - UInt64(1)
+    rowptr = Vector{Int32}(undef, n + 1)
+    colval = Int32[]
+    nzval = T[]
+    acc = Dict{Int32,ComplexF64}()
+    rowptr[1] = Int32(1)
+
+    for i in 1:n
+        word = UInt64(i - 1)
+        empty!(acc)
+        for (dest_word, coeff) in row_entries(word)
+            iszero(coeff) && continue
+            (dest_word & ~mask) == 0 || throw(ArgumentError("dest_word out of range for L=$L"))
+            col = Int32(dest_word + 1)
+            acc[col] = get(acc, col, 0.0im) + ComplexF64(coeff)
+        end
+        if !isempty(acc)
+            cols = sort!(collect(keys(acc)))
+            for col in cols
+                val = acc[col]
+                abs(val) <= 1e-14 && continue
+                push!(colval, col)
+                push!(nzval, T <: Real ? precision(real(val)) : T(val))
+            end
+        end
+        rowptr[i + 1] = Int32(length(colval) + 1)
+    end
+    a = SymmetryMap(rowptr, colval, nzval)
+    return isnothing(ext) ? a : ext.upload(a)
 end
 
 """
@@ -559,8 +660,7 @@ function _sym_start(storage, ::Type{T}, n::Int, rng) where {T}
     return copyto!(v, randn(rng, T, n))
 end
 
-function _sym_ritz(a, s::SymmetrySector, storage, ::Type{T}; nev, tol, maxiter, rng) where {T}
-    n = length(s)
+function _sym_ritz_n(a, n::Int, storage, ::Type{T}; nev, tol, maxiter, rng) where {T}
     v = _sym_start(storage, T, n, rng)
     vals, vecs, info = KrylovKit.eigsolve(
         a, v, nev, :SR;
@@ -568,31 +668,34 @@ function _sym_ritz(a, s::SymmetrySector, storage, ::Type{T}; nev, tol, maxiter, 
         krylovdim=min(n, max(30, 2 * nev + 2)),
     )
     info.converged >= nev || error("only $(info.converged) Ritz pairs converged")
-    return (; energies=real.(vals[1:nev]), vectors=vecs[1:nev], residuals=info.normres[1:nev], sector=s)
+    return (; energies=real.(vals[1:nev]), vectors=vecs[1:nev], residuals=info.normres[1:nev])
+end
+
+function _sym_ritz(a, s::SymmetrySector, storage, ::Type{T}; nev, tol, maxiter, rng) where {T}
+    res = _sym_ritz_n(a, length(s), storage, T; nev, tol, maxiter, rng)
+    return (; res.energies, res.vectors, res.residuals, sector=s)
 end
 
 """
-    low_energy(a::SymmetryMap, s::SymmetrySector; nev=1, shift=nothing, tol=1e-11, maxiter=100, rng=Random.default_rng())
+    low_energy(a::SymmetryMap; nev=1, shift=nothing, tol=1e-11, maxiter=100, rng=Random.default_rng())
 
-Compute the `nev` lowest eigenpairs of a projected Hermitian `SymmetryMap` `a`
+Compute the `nev` lowest eigenpairs of any Hermitian CSR `SymmetryMap` `a`
 on CPU or CUDA GPU using `KrylovKit.eigsolve` (with deflation when `nev > 1`).
 """
 function low_energy(
-    a::SymmetryMap,
-    s::SymmetrySector;
+    a::SymmetryMap;
     nev::Integer=1,
     shift::Union{Nothing,Real}=nothing,
     tol::Real=1e-11,
     maxiter::Integer=100,
     rng=Random.default_rng(),
 )
-    n = length(s)
+    n = size(a, 1)
     1 <= nev <= n || throw(ArgumentError("invalid eigenvalue count"))
     T = eltype(a.nzval) <: Complex ? ComplexF64 : Float64
-    nev == 1 && return _sym_ritz(a, s, a.nzval, T; nev=1, tol, maxiter, rng)
+    nev == 1 && return _sym_ritz_n(a, n, a.nzval, T; nev=1, tol, maxiter, rng)
 
     defl_shift = if isnothing(shift)
-        # Gershgorin upper bound on operator norm: 2 * max_i ∑_j |A_{ij}|
         host_rp = Vector(a.rowptr)
         host_nz = Vector(a.nzval)
         max_row = 0.0
@@ -618,7 +721,7 @@ function low_energy(
         return w
     end
     for _ in 1:nev
-        pair = _sym_ritz(lifted, s, a.nzval, T; nev=1, tol, maxiter, rng)
+        pair = _sym_ritz_n(lifted, n, a.nzval, T; nev=1, tol, maxiter, rng)
         q = only(pair.vectors)
         w = a(q)
         energy = real(dot(q, w))
@@ -627,7 +730,27 @@ function low_energy(
         push!(vectors, q)
     end
     order = sortperm(energies)
-    return (; energies=energies[order], vectors=vectors[order], residuals=residuals[order], sector=s)
+    return (; energies=energies[order], vectors=vectors[order], residuals=residuals[order])
+end
+
+"""
+    low_energy(a::SymmetryMap, s::Union{SymmetrySector,SpinSector}; nev=1, shift=nothing, tol=1e-11, maxiter=100, rng=Random.default_rng())
+
+Compute the `nev` lowest eigenpairs of a projected Hermitian `SymmetryMap` `a`
+on CPU or CUDA GPU, attaching `sector=s` to the returned NamedTuple.
+"""
+function low_energy(
+    a::SymmetryMap,
+    s::Union{SymmetrySector,SpinSector};
+    nev::Integer=1,
+    shift::Union{Nothing,Real}=nothing,
+    tol::Real=1e-11,
+    maxiter::Integer=100,
+    rng=Random.default_rng(),
+)
+    size(a, 1) == length(s) || throw(DimensionMismatch("operator size $(size(a, 1)) != sector size $(length(s))"))
+    res = low_energy(a; nev, shift, tol, maxiter, rng)
+    return (; res.energies, res.vectors, res.residuals, sector=s)
 end
 
 """Krylov low-energy Ritz pairs of `XXZChain` in any `SymmetrySector`."""

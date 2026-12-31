@@ -1,6 +1,28 @@
 # 批量双站点 DMRG
 
-`batched_dmrg(L, s_vals)` 计算开边界自旋链在各个 `s` 下的变分基态。键 `j` 连接格点 `j` 与 `j+1`。奇键的权重为 `1-s`，偶键为 `s`，键上的算符为
+## 模型无关通用接口（`DenseMPO` / `pauli_mpo` / `PauliSum`）
+
+核心求解器 `batched_dmrg(mpos::AbstractVector{<:DenseMPO}; ...)` 与单点便捷入口 `solve_dmrg(mpo::DenseMPO; ...)`（或 `batched_dmrg(mpo::DenseMPO; ...)`）完全与具体物理模型解耦，支持：
+
+- **任意有限长开边界 MPO**：由 `DenseMPO` 表示（站点张量形状 `(Wl, d, d, Wr)`），支持任意局部物理维数 $d \ge 2$（如自旋-1/2、自旋-1 链等），同批内不同键维数的 MPO 自动零填充对齐。
+- **无损压缩 Pauli 构造**：`pauli_mpo(L, terms; max_bond_dim=512)` 将任意 `(label, coeff)` 列表无损压缩为 `DenseMPO`（自动识别偶数个 $Y$ 且实系数时输出纯实数 `DenseMPO{Float64}`，含奇数 $Y$ 或复系数如 DM 相互作用时自动输出 `DenseMPO{ComplexF64}`）。加载 `QuKitCore` 后可直接传入 `PauliSum` / `Vector{PauliSum}`。
+- **实数与复数混合精度（CPU + CUDA GPU）**：支持 `Float32 -> Float64` 与 `ComplexF32 -> ComplexF64`；GPU 路径使用 cuBLAS `gemm_strided_batched` 与 cuSOLVER `syevBatched!`（原生兼容实/复张量）。
+- **外部惩罚 MPO**：可通过 `penalty_mpos` / `penalty_mpo` 在扫掠中叠加任意辅助惩罚项，最终返回能量始终以物理 `mpos` 重新计算。
+
+```julia
+using QuantumToolboxAddons
+
+# 任意 Pauli 项列表 -> 无损压缩 DenseMPO -> 批量 CPU/GPU DMRG
+mpos = [pauli_mpo(8, [("ZZIIIIII", -1.0), ("XIIIIIII", -h)]) for h in (0.4, 1.0, 1.6)]
+res = batched_dmrg(mpos; chi=32, device=:cpu, sweeps_fp32=2, sweeps_fp64=4, nstates=2, ortho_weight=20.0)
+
+# 单点入口（与 ITensorMPS.dmrg 无命名冲突）
+single = solve_dmrg(mpos[1]; chi=32, nstates=2, ortho_weight=20.0)
+```
+
+## 交错键 SSH-XXZ 便捷重载
+
+`batched_dmrg(L, s_vals)` 是开边界交错自旋链的便捷预设入口。键 `j` 连接格点 `j` 与 `j+1`。奇键的权重为 `1-s`，偶键为 `s`，键上的算符为
 
 ```math
 e^{-\delta}(X_j X_{j+1} + Y_j Y_{j+1}) + e^{\delta} Z_j Z_{j+1}.
