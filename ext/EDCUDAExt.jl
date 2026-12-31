@@ -1,7 +1,10 @@
 module EDCUDAExt
 using CUDA
 import QuantumToolboxAddons: SpinSector, SectorMap, SymmetryMap, _row_action, _symmetry_csr_row
-upload(s::SpinSector) = SpinSector(s.L, s.down, CuArray(s.states), CuArray(s.lowhalf), CuArray(s.highhalf))
+is_functional() = CUDA.functional()
+
+upload(s::SpinSector) = s.states isa CuVector ? s :
+    SpinSector(s.L, s.down, CuArray(s.states), CuArray(s.lowhalf), CuArray(s.highhalf))
 
 function _hv!(out, v, states, lo, hi, L, odd, even, xy, zz)
     i = Int(blockIdx().x - 1) * blockDim().x + threadIdx().x
@@ -20,7 +23,11 @@ function (a::SectorMap)(v::CuVector)
     return out
 end
 
-upload(a::SymmetryMap) = SymmetryMap(CuArray(a.rowptr), CuArray(a.colval), CuArray(a.nzval))
+# Preserve the host-vector interface when an automatic map is GPU-resident.
+(a::SectorMap{<:SpinSector{<:CuVector}})(v::Vector) = Array(a(CuVector(v)))
+
+upload(a::SymmetryMap) = a.rowptr isa CuVector ? a :
+    SymmetryMap(CuArray(a.rowptr), CuArray(a.colval), CuArray(a.nzval))
 
 function _symmetry_csr_hv!(out, v, rowptr, colval, nzval, n)
     i = Int(blockIdx().x - 1) * blockDim().x + threadIdx().x
@@ -39,6 +46,8 @@ function (a::SymmetryMap)(v::CuVector)
     @cuda threads=256 blocks=cld(n, 256) _symmetry_csr_hv!(out, v, a.rowptr, a.colval, a.nzval, n)
     return out
 end
+
+(a::SymmetryMap{<:CuVector})(v::Vector) = Array(a(CuVector(v)))
 
 function _syev_batched_chunk!(dH::CuArray{T,3}, k_nev::Int, vectors::Bool) where {T}
     if vectors

@@ -399,6 +399,53 @@ end
     end
 
     @testset "QuKitExt model-agnostic PauliSum DMRG & ED" begin
+        @testset "PauliSum device selection" begin
+            h = pauli_sum(XXZChain(4, 0.53))
+            spin = spin_sector(4)
+            sym = symmetry_sector(4)
+            opts = (; chi=4, sweeps_fp32=0, sweeps_fp64=1, return_tensors=false)
+            cases = (
+                (; kwargs...) -> sector_map(h; kwargs...).rowptr,
+                (; kwargs...) -> sector_map(h, spin; kwargs...).rowptr,
+                (; kwargs...) -> sector_map(h, sym; kwargs...).rowptr,
+                (; kwargs...) -> low_energy(h; rng=Xoshiro(1), kwargs...).vectors[1],
+                (; kwargs...) -> low_energy(h, spin; rng=Xoshiro(1), kwargs...).vectors[1],
+                (; kwargs...) -> low_energy(h, sym; rng=Xoshiro(1), kwargs...).vectors[1],
+                (; kwargs...) -> batched_ed([h], ones(1, 1); sector=spin, kwargs...).values,
+                (; kwargs...) -> batched_dmrg([h]; opts..., kwargs...).energies,
+                (; kwargs...) -> batched_dmrg(h; opts..., kwargs...).energy,
+                (; kwargs...) -> solve_dmrg(h; opts..., kwargs...).energy,
+            )
+            ed = Base.get_extension(QuantumToolboxAddons, :EDCUDAExt)
+            cuda_available = !isnothing(ed) && ed.is_functional()
+            for run in cases
+                @test run() ≈ run(; device=:cpu)
+                @test run(; device=:auto) isa Union{Array,Number}
+                @test_throws ArgumentError run(; device=:invalid)
+                if !cuda_available
+                    @test_throws ArgumentError run(; device=:gpu)
+                end
+            end
+
+            if cuda_available
+                N, B = 16, 128
+                @test QuantumToolboxAddons._dense_ed_backend(:auto, N, B, Float64, true) === ed
+                coeffs = ones(1, B)
+                auto = batched_ed([h], coeffs; nev=2)
+                @test auto.values ≈ batched_ed([h], coeffs; nev=2, device=:gpu).values
+                @test auto.values ≈ batched_ed([h], coeffs; nev=2, device=:cpu).values
+
+                L = 17
+                labels = ["I"^(j - 1) * "X" * "I"^(L - j) for j in 1:8]
+                large = PauliSum(labels, fill(-1.0, length(labels)))
+                a = sector_map(large)
+                @test !(a.rowptr isa Vector)
+                res = low_energy(large; rng=Xoshiro(7))
+                @test !(only(res.vectors) isa Vector)
+                @test res.energies ≈ low_energy(large; device=:cpu, rng=Xoshiro(7)).energies
+            end
+        end
+
         # 1. Non-U(1) TFIM via PauliSum -> native DenseMPO, batched_dmrg, and full-space low_energy
         L = 8
         hs = [0.4, 1.0, 1.6]

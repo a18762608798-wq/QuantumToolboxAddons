@@ -382,6 +382,26 @@ Base.size(a::SymmetryMap) = (length(a.rowptr) - 1, length(a.rowptr) - 1)
 Base.size(a::SymmetryMap, dim::Integer) = dim in (1, 2) ? (length(a.rowptr) - 1) : 1
 Base.eltype(a::SymmetryMap) = eltype(a.nzval)
 
+# Sparse Ritz solves need both enough rows and enough nonzeros to amortize
+# GPU launches and reductions. See benchmark/device.jl.
+const _AUTO_CSR_MIN_N = 131_072
+const _AUTO_CSR_MIN_NNZ = 1_048_576
+
+function _csr_backend(a::SymmetryMap, device)
+    profitable = size(a, 1) >= _AUTO_CSR_MIN_N && length(a.nzval) >= _AUTO_CSR_MIN_NNZ
+    return _ed_backend(device; profitable)
+end
+
+function _place_csr(a::SymmetryMap, ext)
+    isnothing(ext) || return ext.upload(a)
+    return a.rowptr isa Vector ? a : SymmetryMap(Vector(a.rowptr), Vector(a.colval), Vector(a.nzval))
+end
+
+function _finish_csr(rowptr, colval, nzval, device, ext)
+    a = SymmetryMap(rowptr, colval, nzval)
+    return _place_csr(a, device === :auto ? _csr_backend(a, device) : ext)
+end
+
 @inline function _symmetry_csr_row(i, v, rowptr, colval, nzval)
     @inbounds start = rowptr[i]
     @inbounds stop = rowptr[i + 1] - Int32(1)
@@ -415,17 +435,23 @@ function _sym_scalar_type(::Type{C}, ::Type{P}) where {C,P<:AbstractFloat}
 end
 
 """
-    project_operator(row_entries, s::SymmetrySector; device=:cpu, precision=Float64, complex_op=false) -> SymmetryMap
+    project_operator(row_entries, s::SymmetrySector; device=:auto, precision=Float64, complex_op=false) -> SymmetryMap
 
 Project an arbitrary `G`-invariant Hamiltonian onto `s::SymmetrySector`.
 `row_entries(word::UInt64)` must return an iterable of `(dest_word::UInt64, coeff::Number)`
 pairs giving the nonzero matrix elements `⟨word | H | dest_word⟩ = coeff` in the
 `s.spin` computational basis.
+
+`device=:auto` uploads the CSR operator when a functional CUDA extension is
+loaded and the projected dimension and nonzero count meet the GPU thresholds.
+Use `:cpu` or `:gpu` to select a backend explicitly. A host vector produces a
+host result. For repeated GPU products, pass a CUDA vector to keep the result
+on the GPU.
 """
 function project_operator(
     row_entries,
     s::SymmetrySector{C};
-    device::Symbol=:cpu,
+    device=:auto,
     precision::Type{<:AbstractFloat}=Float64,
     complex_op::Bool=false,
 ) where {C}
@@ -465,19 +491,19 @@ function project_operator(
         end
         rowptr[i + 1] = Int32(length(colval) + 1)
     end
-    a = SymmetryMap(rowptr, colval, nzval)
-    return isnothing(ext) ? a : ext.upload(a)
+    return _finish_csr(rowptr, colval, nzval, device, ext)
 end
 
 """
-    project_operator(H::AbstractMatrix, s::SymmetrySector; device=:cpu, precision=Float64) -> SymmetryMap
+    project_operator(H::AbstractMatrix, s::SymmetrySector; device=:auto, precision=Float64) -> SymmetryMap
 
 Project a `G`-invariant Hamiltonian matrix `H` defined on `s.spin` onto `s::SymmetrySector`.
+Device selection follows the row-function overload of [`project_operator`](@ref).
 """
 function project_operator(
     H::AbstractMatrix,
     s::SymmetrySector{C};
-    device::Symbol=:cpu,
+    device=:auto,
     precision::Type{<:AbstractFloat}=Float64,
 ) where {C}
     nspin = length(s.spin)
@@ -497,16 +523,17 @@ function project_operator(
 end
 
 """
-    project_operator(row_entries, s::SpinSector; device=:cpu, precision=Float64, complex_op=false) -> SymmetryMap
+    project_operator(row_entries, s::SpinSector; device=:auto, precision=Float64, complex_op=false) -> SymmetryMap
 
 Build a CSR linear operator `SymmetryMap` on `s::SpinSector` from an arbitrary
 bitstring row function `row_entries(word::UInt64)` returning `(dest_word, coeff)` pairs
 (`⟨word | H | dest_word⟩ = coeff`). Entries leaving the `s.down` magnetization sector are ignored.
+Device selection uses the projected dimension and CSR nonzero count with `:auto`.
 """
 function project_operator(
     row_entries,
     s::SpinSector;
-    device::Symbol=:cpu,
+    device=:auto,
     precision::Type{<:AbstractFloat}=Float64,
     complex_op::Bool=false,
 )
@@ -540,21 +567,21 @@ function project_operator(
         end
         rowptr[i + 1] = Int32(length(colval) + 1)
     end
-    a = SymmetryMap(rowptr, colval, nzval)
-    return isnothing(ext) ? a : ext.upload(a)
+    return _finish_csr(rowptr, colval, nzval, device, ext)
 end
 
 """
-    project_operator(row_entries, L::Integer; device=:cpu, precision=Float64, complex_op=false) -> SymmetryMap
+    project_operator(row_entries, L::Integer; device=:auto, precision=Float64, complex_op=false) -> SymmetryMap
 
 Build a CSR linear operator `SymmetryMap` on the full `2^L` computational basis
 (big-endian, site 1 = bit `L-1`) from an arbitrary bitstring row function
 `row_entries(word::UInt64)` returning `(dest_word, coeff)` pairs.
+Device selection uses the full-space dimension and CSR nonzero count with `:auto`.
 """
 function project_operator(
     row_entries,
     L::Integer;
-    device::Symbol=:cpu,
+    device=:auto,
     precision::Type{<:AbstractFloat}=Float64,
     complex_op::Bool=false,
 )
@@ -590,16 +617,16 @@ function project_operator(
         end
         rowptr[i + 1] = Int32(length(colval) + 1)
     end
-    a = SymmetryMap(rowptr, colval, nzval)
-    return isnothing(ext) ? a : ext.upload(a)
+    return _finish_csr(rowptr, colval, nzval, device, ext)
 end
 
 """
-    sector_map(h::XXZChain, s::SymmetrySector; device=:cpu, precision=Float64) -> SymmetryMap
+    sector_map(h::XXZChain, s::SymmetrySector; device=:auto, precision=Float64) -> SymmetryMap
 
 Build the CSR projected `XXZChain` Hamiltonian on any `SymmetrySector` (CPU or CUDA GPU).
+Device selection follows [`project_operator`](@ref).
 """
-function sector_map(h::XXZChain, s::SymmetrySector{C}; device::Symbol=:cpu, precision::Type{<:AbstractFloat}=Float64) where {C}
+function sector_map(h::XXZChain, s::SymmetrySector{C}; device=:auto, precision::Type{<:AbstractFloat}=Float64) where {C}
     h.L == s.spin.L || throw(DimensionMismatch("sector width"))
     precision in (Float32, Float64) || throw(ArgumentError("expected Float32 or Float64"))
     ext = _ed_backend(device)
@@ -651,8 +678,7 @@ function sector_map(h::XXZChain, s::SymmetrySector{C}; device::Symbol=:cpu, prec
         end
         rowptr[i + 1] = Int32(length(colval) + 1)
     end
-    a = SymmetryMap(rowptr, colval, nzval)
-    return isnothing(ext) ? a : ext.upload(a)
+    return _finish_csr(rowptr, colval, nzval, device, ext)
 end
 
 function _sym_start(storage, ::Type{T}, n::Int, rng) where {T}
@@ -677,13 +703,18 @@ function _sym_ritz(a, s::SymmetrySector, storage, ::Type{T}; nev, tol, maxiter, 
 end
 
 """
-    low_energy(a::SymmetryMap; nev=1, shift=nothing, tol=1e-11, maxiter=100, rng=Random.default_rng())
+    low_energy(a::SymmetryMap; device=:auto, nev=1, shift=nothing, tol=1e-11,
+               maxiter=100, rng=Random.default_rng())
 
 Compute the `nev` lowest eigenpairs of any Hermitian CSR `SymmetryMap` `a`
 on CPU or CUDA GPU using `KrylovKit.eigsolve` (with deflation when `nev > 1`).
+The CSR operator is transferred if needed to the backend selected by `device`.
+With `:auto`, the projected dimension and nonzero count determine CUDA
+eligibility. Ritz vectors reside on the selected device.
 """
 function low_energy(
     a::SymmetryMap;
+    device=:auto,
     nev::Integer=1,
     shift::Union{Nothing,Real}=nothing,
     tol::Real=1e-11,
@@ -692,6 +723,7 @@ function low_energy(
 )
     n = size(a, 1)
     1 <= nev <= n || throw(ArgumentError("invalid eigenvalue count"))
+    a = _place_csr(a, _csr_backend(a, device))
     T = eltype(a.nzval) <: Complex ? ComplexF64 : Float64
     nev == 1 && return _sym_ritz_n(a, n, a.nzval, T; nev=1, tol, maxiter, rng)
 
@@ -734,14 +766,17 @@ function low_energy(
 end
 
 """
-    low_energy(a::SymmetryMap, s::Union{SymmetrySector,SpinSector}; nev=1, shift=nothing, tol=1e-11, maxiter=100, rng=Random.default_rng())
+    low_energy(a::SymmetryMap, s::Union{SymmetrySector,SpinSector}; device=:auto,
+               nev=1, shift=nothing, tol=1e-11, maxiter=100, rng=Random.default_rng())
 
 Compute the `nev` lowest eigenpairs of a projected Hermitian `SymmetryMap` `a`
-on CPU or CUDA GPU, attaching `sector=s` to the returned NamedTuple.
+on CPU or CUDA GPU, attaching `sector=s` to the returned NamedTuple. Device
+selection follows the overload without a sector argument.
 """
 function low_energy(
     a::SymmetryMap,
     s::Union{SymmetrySector,SpinSector};
+    device=:auto,
     nev::Integer=1,
     shift::Union{Nothing,Real}=nothing,
     tol::Real=1e-11,
@@ -749,16 +784,22 @@ function low_energy(
     rng=Random.default_rng(),
 )
     size(a, 1) == length(s) || throw(DimensionMismatch("operator size $(size(a, 1)) != sector size $(length(s))"))
-    res = low_energy(a; nev, shift, tol, maxiter, rng)
+    res = low_energy(a; device, nev, shift, tol, maxiter, rng)
     return (; res.energies, res.vectors, res.residuals, sector=s)
 end
 
-"""Krylov low-energy Ritz pairs of `XXZChain` in any `SymmetrySector`."""
+"""
+    low_energy(h::XXZChain, s::SymmetrySector; device=:auto, nev=1, tol=1e-11,
+               maxiter=100, rng=Random.default_rng())
+
+Compute Krylov low-energy Ritz pairs of `XXZChain` in any `SymmetrySector`.
+Device selection follows the CSR overload of [`low_energy`](@ref).
+"""
 function low_energy(
     h::XXZChain,
     s::SymmetrySector;
     nev::Integer=1,
-    device::Symbol=:cpu,
+    device=:auto,
     tol::Real=1e-11,
     maxiter::Integer=100,
     rng=Random.default_rng(),
@@ -768,5 +809,5 @@ function low_energy(
     bond_norm = 2 * exp(-Float64(h.delta)) + exp(Float64(h.delta))
     total_weight = (h.L ÷ 2) * abs(1 - Float64(h.s)) + (h.L ÷ 2 - 1) * abs(Float64(h.s))
     shift = 2.0 * max(1.0, total_weight * bond_norm)
-    return low_energy(a, s; nev, shift, tol, maxiter, rng)
+    return low_energy(a, s; device, nev, shift, tol, maxiter, rng)
 end

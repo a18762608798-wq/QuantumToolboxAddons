@@ -14,6 +14,8 @@ CUDA.allowscalar(false)
     include("../test/excited.jl")
     include("../test/mpo_general.jl")
     include("../test/batched_ed.jl")
+    include("../test/device.jl")
+    include("device.jl")
 
     @testset "Matrix-free ED (CUDA)" begin
         @test !isnothing(Base.get_extension(QuantumToolboxAddons, :EDCUDAExt))

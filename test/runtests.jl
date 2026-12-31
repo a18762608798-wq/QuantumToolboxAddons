@@ -8,4 +8,5 @@ using Test
     include("excited.jl")
     include("mpo_general.jl")
     include("batched_ed.jl")
+    include("device.jl")
 end

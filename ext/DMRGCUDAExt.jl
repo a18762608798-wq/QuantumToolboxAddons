@@ -2,15 +2,13 @@ module DMRGCUDAExt
 
 using CUDA
 using LinearAlgebra
-import QuantumToolboxAddons: _dmrg_gpu_backend, _dmrg_upload, _dmrg_sync,
+import QuantumToolboxAddons: _dmrg_upload, _dmrg_sync,
                              _dmrg_zeros, _dmrg_gemm, _dmrg_eigh
 
 struct _DMRGGPU end
 
-function _dmrg_gpu_backend()
-    CUDA.functional() || error("CUDA is loaded but no functional CUDA device is available")
-    return _DMRGGPU()
-end
+is_functional() = CUDA.functional()
+gpu_backend() = _DMRGGPU()
 
 _dmrg_upload(::_DMRGGPU, x) = CuArray(x)
 _dmrg_sync(::_DMRGGPU) = CUDA.synchronize()

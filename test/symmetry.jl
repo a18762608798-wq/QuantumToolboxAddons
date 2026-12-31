@@ -144,7 +144,7 @@ end
         @test maximum(res_cpu.residuals) < 1e-10
         if isdefined(Main, :CUDA)
             a_gpu = project_operator(pbc_heisenberg_row, sec; device=:gpu)
-            res_gpu = low_energy(a_gpu, sec; nev, rng=Xoshiro(77 + k))
+            res_gpu = low_energy(a_gpu, sec; device=:gpu, nev, rng=Xoshiro(77 + k))
             @test res_gpu.energies ≈ res_cpu.energies atol=1e-10
             @test all(v -> v isa CuVector, res_gpu.vectors)
             append!(all_k_gpu_eigs, res_gpu.energies)

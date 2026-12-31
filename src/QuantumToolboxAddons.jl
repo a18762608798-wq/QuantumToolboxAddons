@@ -13,6 +13,7 @@ function quantum_object end
 function to_mpo end
 function to_mps end
 
+include("device.jl")
 include("ed.jl")
 include("symmetry.jl")
 include("batched_ed.jl")

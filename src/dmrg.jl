@@ -1,5 +1,4 @@
 struct _DMRGCPU end
-function _dmrg_gpu_backend end
 
 _dmrg_upload(::_DMRGCPU, x) = x
 _dmrg_sync(::_DMRGCPU) = nothing
@@ -426,7 +425,7 @@ function _dmrg_precision_types(is_complex::Bool, sweeps_fp32::Int, sweeps_fp64::
     return low_t, high_t, start_type, final_type
 end
 
-function _validate_dmrg_args(L, chi, krylov_dim, sweeps_fp32, sweeps_fp64, batch_size, nstates, ortho_weight, device)
+function _validate_dmrg_args(L, chi, krylov_dim, sweeps_fp32, sweeps_fp64, batch_size, nstates, ortho_weight)
     L >= 2 || throw(ArgumentError("L must be at least 2"))
     nstates >= 1 || throw(ArgumentError("invalid state count"))
     if nstates > 1
@@ -438,26 +437,36 @@ function _validate_dmrg_args(L, chi, krylov_dim, sweeps_fp32, sweeps_fp64, batch
     sweeps_fp32 >= 0 && sweeps_fp64 >= 0 && sweeps_fp32 + sweeps_fp64 > 0 ||
         throw(ArgumentError("expected at least one sweep"))
     isnothing(batch_size) || batch_size >= 1 || throw(ArgumentError("batch_size must be positive"))
-    backend = if device === :cpu
-        _DMRGCPU()
-    elseif device === :gpu
-        hasmethod(_dmrg_gpu_backend, Tuple{}) ||
-            throw(ArgumentError("load CUDA before calling batched_dmrg with device=:gpu"))
-        _dmrg_gpu_backend()
-    else
-        throw(ArgumentError("device must be :cpu or :gpu"))
-    end
-    return backend
+    return nothing
+end
+
+# Measured with both direct contractions and DenseMPOs. See benchmark/device.jl.
+const _AUTO_DMRG_MIN_L = 12
+const _AUTO_DMRG_MIN_CHI = 8
+const _AUTO_DMRG_MIN_BATCH = 32
+const _AUTO_DMRG_LARGE_BOND_MIN_L = 16
+const _AUTO_DMRG_LARGE_BOND_MIN_CHI = 32
+const _AUTO_DMRG_LARGE_BOND_MIN_BATCH = 8
+
+function _resolve_dmrg_backend(device, L, chi, chunk)
+    profitable = (L >= _AUTO_DMRG_MIN_L && chi >= _AUTO_DMRG_MIN_CHI && chunk >= _AUTO_DMRG_MIN_BATCH) ||
+                 (L >= _AUTO_DMRG_LARGE_BOND_MIN_L && chi >= _AUTO_DMRG_LARGE_BOND_MIN_CHI &&
+                  chunk >= _AUTO_DMRG_LARGE_BOND_MIN_BATCH)
+    ext = _cuda_backend(device, :DMRGCUDAExt, profitable)
+    return isnothing(ext) ? _DMRGCPU() : ext.gpu_backend()
 end
 
 """
-    batched_dmrg(mpos::AbstractVector{<:DenseMPO}; chi=32, device=:cpu,
+    batched_dmrg(mpos::AbstractVector{<:DenseMPO}; chi=32, device=:auto,
                  sweeps_fp32=2, sweeps_fp64=2, krylov_dim=8, seed=42,
                  batch_size=nothing, return_tensors=true, nstates=1,
                  ortho_weight=20.0, penalty_mpos=nothing)
 
 Model-agnostic batched two-site finite DMRG over an arbitrary batch of `DenseMPO`
 Hamiltonians (real or complex, arbitrary local physical dimensions) on CPU or CUDA GPU.
+`device=:auto` selects CUDA when the extension is functional and the chain length,
+attainable MPS bond dimension, and batch size per chunk meet the GPU thresholds.
+Use `:cpu` or `:gpu` to select a backend explicitly.
 
 If `penalty_mpos` is supplied (same length as `mpos`), sweeps minimize `mpos[k] + penalty_mpos[k]`
 while final reported `energies` are always re-evaluated with the physical `mpos[k]`.
@@ -465,7 +474,7 @@ For `nstates > 1`, successive excited states are found via rank-one overlap pena
 `ortho_weight * |ψ_k⟩⟨ψ_k|`.
 """
 function batched_dmrg(mpos::AbstractVector{<:DenseMPO}; chi::Integer=32,
-                      device::Symbol=:cpu, sweeps_fp32::Integer=2, sweeps_fp64::Integer=2,
+                      device=:auto, sweeps_fp32::Integer=2, sweeps_fp64::Integer=2,
                       krylov_dim::Integer=8, seed::Integer=42,
                       batch_size::Union{Nothing,Integer}=nothing,
                       return_tensors::Bool=true, nstates::Integer=1,
@@ -486,16 +495,17 @@ function batched_dmrg(mpos::AbstractVector{<:DenseMPO}; chi::Integer=32,
             throw(DimensionMismatch("penalty_mpos length $(length(penalty_mpos)) != mpos length $batch"))
         [mpos[k] + penalty_mpos[k] for k in 1:batch]
     end
-    backend = _validate_dmrg_args(L, chi, krylov_dim, sweeps_fp32, sweeps_fp64,
-                                  batch_size, nstates, ortho_weight, device)
+    _validate_dmrg_args(L, chi, krylov_dim, sweeps_fp32, sweeps_fp64,
+                        batch_size, nstates, ortho_weight)
 
     is_complex = any(m -> eltype(m) <: Complex, mpos) || any(m -> eltype(m) <: Complex, opt_mpos)
     low_t, high_t, start_type, final_type = _dmrg_precision_types(is_complex, Int(sweeps_fp32), Int(sweeps_fp64))
 
     chunk_size = isnothing(batch_size) ? max(1, batch) : min(Int(batch_size), max(1, batch))
+    bonds = _dmrg_bonds(sdims, Int(chi))
+    backend = _resolve_dmrg_backend(device, L, maximum(bonds), chunk_size)
     energies = Matrix{Float64}(undef, nstates, batch)
     rng = MersenneTwister(seed)
-    bonds = _dmrg_bonds(sdims, Int(chi))
     tensors = return_tensors ? [_dmrg_allocate_mps(final_type, bonds, sdims, batch) for _ in 1:nstates] : nothing
     overlaps = nstates > 1 ? zeros(Float64, nstates, nstates, batch) : nothing
     time_fp32 = time_fp64 = 0.0
@@ -561,12 +571,13 @@ function batched_dmrg(mpos::AbstractVector{<:DenseMPO}; chi::Integer=32,
 end
 
 """
-    solve_dmrg(mpo::DenseMPO; chi=32, device=:cpu, sweeps_fp32=2, sweeps_fp64=2,
+    solve_dmrg(mpo::DenseMPO; chi=32, device=:auto, sweeps_fp32=2, sweeps_fp64=2,
                krylov_dim=8, seed=42, return_tensors=true, nstates=1,
                ortho_weight=20.0, penalty_mpo=nothing)
 
 Single-Hamiltonian convenience wrapper around `batched_dmrg` (does not collide with
 `ITensorMPS.dmrg` when both packages are loaded).
+Device selection follows [`batched_dmrg`](@ref) with a batch of one Hamiltonian.
 For `nstates == 1`, returns `(; energy, tensors, time_fp32, time_fp64)` where `tensors[i]`
 has shape `(left, phys, right)`. For `nstates > 1`, returns `(; energies, tensors, overlaps, time_fp32, time_fp64)`.
 """
@@ -589,22 +600,23 @@ end
 batched_dmrg(mpo::DenseMPO; kwargs...) = solve_dmrg(mpo; kwargs...)
 
 """
-    batched_dmrg(L, s_vals; delta=-2.0, chi=32, device=:cpu, sweeps_fp32=2,
+    batched_dmrg(L, s_vals; delta=-2.0, chi=32, device=:auto, sweeps_fp32=2,
                  sweeps_fp64=2, krylov_dim=8, seed=42, batch_size=nothing,
                  return_tensors=true, xbias=0.0, zpenalty=0.0, initial=:random,
                  nstates=1, ortho_weight=20.0)
 
 Convenience overload of `batched_dmrg` for the open-boundary alternating SSH-XXZ chain
 `exp(-delta)*(XX + YY) + exp(delta)*ZZ` with odd bond weight `1 - s` and even weight `s`.
+Device selection follows the `DenseMPO` overload.
 """
 function batched_dmrg(L::Integer, s_vals; delta::Real=-2.0, chi::Integer=32,
-                      device::Symbol=:cpu, sweeps_fp32::Integer=2, sweeps_fp64::Integer=2,
+                      device=:auto, sweeps_fp32::Integer=2, sweeps_fp64::Integer=2,
                       krylov_dim::Integer=8, seed::Integer=42, batch_size::Union{Nothing,Integer}=nothing,
                       return_tensors::Bool=true, xbias::Real=0.0, zpenalty::Real=0.0, initial::Symbol=:random,
                       nstates::Integer=1, ortho_weight::Real=20.0)
     (L >= 8 * sizeof(Int) - 1 || nstates <= 1 << L) || throw(ArgumentError("invalid state count"))
-    backend = _validate_dmrg_args(L, chi, krylov_dim, sweeps_fp32, sweeps_fp64,
-                                  batch_size, nstates, ortho_weight, device)
+    _validate_dmrg_args(L, chi, krylov_dim, sweeps_fp32, sweeps_fp64,
+                        batch_size, nstates, ortho_weight)
     zpenalty >= 0 || throw(ArgumentError("zpenalty must be nonnegative"))
     initial in (:random, :dimers) || throw(ArgumentError("initial must be :random or :dimers"))
     params = collect(Float64, s_vals)
@@ -616,6 +628,7 @@ function batched_dmrg(L::Integer, s_vals; delta::Real=-2.0, chi::Integer=32,
     start_type = sweeps_fp32 > 0 ? Float32 : Float64
     final_type = sweeps_fp64 > 0 ? Float64 : Float32
     bonds = _dmrg_bonds(Int(L), Int(chi))
+    backend = _resolve_dmrg_backend(device, L, maximum(bonds), chunk_size)
     tensors = return_tensors ? [_dmrg_allocate_mps(final_type, bonds, batch) for _ in 1:nstates] : nothing
     overlaps = nstates > 1 ? zeros(Float64, nstates, nstates, batch) : nothing
     time_fp32 = time_fp64 = 0.0

@@ -38,7 +38,7 @@ result = batched_dmrg(32, s_vals; delta=-2.0, chi=32, device=:cpu,
                       sweeps_fp32=2, sweeps_fp64=2, krylov_dim=8, seed=42)
 ```
 
-CUDA 路径使用 CUDA.jl 6.6 所提供的 cuBLAS 和 cuSOLVER 封装，批量特征分解要求 cuSOLVER 11.7.1 或更高版本。加载 `CUDA` 后将 `device` 设为 `:gpu`。
+CUDA 路径使用 CUDA.jl 6.6 所提供的 cuBLAS 和 cuSOLVER 封装，批量特征分解要求 cuSOLVER 11.7.1 或更高版本。默认 `device=:auto` 根据链长、有效键维数和每块批量大小选择设备，规模条件见 [README](../README.md#设备选择)。加载 `CUDA` 后可用 `device=:gpu` 强制选择 GPU。
 
 ```julia
 using CUDA, QuantumToolboxAddons
