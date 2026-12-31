@@ -311,10 +311,12 @@ function _dmrg_lanczos(backend, left, W12, right, theta, krylov_dim, projectors,
     return reshape(_dmrg_gemm(backend, 'N', 'N', Q, coeffs), size(theta))
 end
 
-function _dmrg_split(backend, theta, keep, to_right)
+function _dmrg_split(backend, theta, keep, to_right, discarded=nothing)
     left, d1, d2, right, batch = size(theta)
     A = reshape(theta, d1 * left, d2 * right, batch)
     side = size(A, to_right ? 1 : 2)
+    # Project onto the discarded subspace to measure its weight directly.
+    # Subtracting the retained weight from the total loses small truncation errors.
     if side == keep
         identity = _dmrg_upload(backend, reshape(Matrix{eltype(A)}(I, side, side), side, side, 1))
         basis = similar(A, side, side, batch)
@@ -325,17 +327,39 @@ function _dmrg_split(backend, theta, keep, to_right)
         vectors = _dmrg_eigh(backend, rho)
         X = copy(view(vectors, :, side - keep + 1:side, :))
         Y = _dmrg_gemm(backend, 'C', 'N', X, A)
+        if !isnothing(discarded)
+            rejected = copy(view(vectors, :, 1:side - keep, :))
+            lost = _dmrg_gemm(backend, 'C', 'N', rejected, A)
+            discarded .= max.(discarded, sum(abs2, lost; dims=(1, 2)) ./ sum(abs2, A; dims=(1, 2)))
+        end
     else
         rho = _dmrg_gemm(backend, 'C', 'N', A, A)
         vectors = _dmrg_eigh(backend, rho)
         V = copy(view(vectors, :, side - keep + 1:side, :))
         X = _dmrg_gemm(backend, 'N', 'N', A, V)
         Y = _dmrg_conj(permutedims(V, (2, 1, 3)))
+        if !isnothing(discarded)
+            rejected = copy(view(vectors, :, 1:side - keep, :))
+            lost = _dmrg_gemm(backend, 'N', 'N', A, rejected)
+            discarded .= max.(discarded, sum(abs2, lost; dims=(1, 2)) ./ sum(abs2, A; dims=(1, 2)))
+        end
     end
     return reshape(X, left, d1, keep, batch), reshape(Y, keep, d2, right, batch)
 end
 
-function _dmrg_phase_mpo!(backend, mps, W_opt, W_phys, sweeps, krylov_dim, fixed, ortho_weight)
+function _dmrg_sweep_energy(backend, mps, W_opt, W_phys, right, edge)
+    env = right[1]
+    if W_phys !== W_opt
+        env = edge
+        for i in length(mps):-1:2
+            env = _dmrg_right(backend, env, mps[i], W_phys[i])
+        end
+    end
+    return real.(vec(_dmrg_right(backend, env, mps[1], W_phys[1])))
+end
+
+function _dmrg_phase_mpo!(backend, mps, W_opt, W_phys, sweeps, krylov_dim, fixed, ortho_weight,
+                          history)
     L = length(mps)
     T = eltype(first(mps))
     batch = size(first(mps), 4)
@@ -360,7 +384,12 @@ function _dmrg_phase_mpo!(backend, mps, W_opt, W_phys, sweeps, krylov_dim, fixed
         end
         (; left=left_overlap, right=right_overlap, previous)
     end
-    for _ in 1:sweeps
+    recording = !isnothing(history)
+    sweep_energies = recording ? _dmrg_zeros(backend, real(T), sweeps, batch) : nothing
+    sweep_weights = recording ? _dmrg_zeros(backend, real(T), sweeps, batch) : nothing
+    discarded = recording ? _dmrg_zeros(backend, real(T), 1, 1, batch) : nothing
+    for sweep in 1:sweeps
+        recording && fill!(discarded, 0)
         for to_right in (true, false)
             sites = to_right ? (1:(L - 1)) : ((L - 1):-1:1)
             for i in sites
@@ -369,7 +398,7 @@ function _dmrg_phase_mpo!(backend, mps, W_opt, W_phys, sweeps, krylov_dim, fixed
                     _dmrg_overlap_vector(backend, o.left[i], o.right[i + 1], o.previous[i], o.previous[i + 1])
                 end
                 theta = _dmrg_lanczos(backend, left[i], pairs[i], right[i + 1], theta, krylov_dim, projectors, weight)
-                mps[i], mps[i + 1] = _dmrg_split(backend, theta, size(mps[i], 3), to_right)
+                mps[i], mps[i + 1] = _dmrg_split(backend, theta, size(mps[i], 3), to_right, discarded)
                 if to_right
                     left[i + 1] = _dmrg_left(backend, left[i], mps[i], W_opt[i])
                     for o in overlaps
@@ -383,29 +412,38 @@ function _dmrg_phase_mpo!(backend, mps, W_opt, W_phys, sweeps, krylov_dim, fixed
                 end
             end
         end
+        if recording
+            sweep_weights[sweep, :] .= vec(discarded)
+            if sweep < sweeps
+                energy = _dmrg_sweep_energy(backend, mps, W_opt, W_phys, right, edge)
+                norm_squared = vec(sum(abs2, mps[1]; dims=(1, 2, 3)))
+                sweep_energies[sweep, :] .= energy ./ norm_squared
+            end
+        end
     end
 
     # Orthogonality center sits at site 1 after the left-moving sweep;
     # normalize directly without relying on any model-specific MPO channel.
     nrm = sqrt.(sum(abs2, mps[1]; dims=(1, 2, 3)))
     mps[1] ./= nrm
-    if W_phys !== W_opt
-        right[L] = edge
-        for i in L:-1:2
-            right[i - 1] = _dmrg_right(backend, right[i], mps[i], W_phys[i])
-        end
+    energy = _dmrg_sweep_energy(backend, mps, W_opt, W_phys, right, edge)
+    if recording
+        sweep_energies[sweeps, :] .= energy
+        history.energies .= Array(sweep_energies)
+        history.weights .= Array(sweep_weights)
     end
-    return real.(vec(_dmrg_right(backend, right[1], mps[1], W_phys[1])))
+    return energy
 end
 
 function _dmrg_phase!(backend, mps, s_vals, delta, sweeps, krylov_dim, xbias, zpenalty,
-                      fixed, ortho_weight)
+                      fixed, ortho_weight, history)
     L = length(mps)
     T = eltype(first(mps))
     W_opt = _dmrg_mpo(backend, T, L, s_vals, delta, xbias, zpenalty)
     W_phys = (iszero(xbias) && iszero(zpenalty)) ? W_opt :
              _dmrg_mpo(backend, T, L, s_vals, delta, 0.0, 0.0)
-    return _dmrg_phase_mpo!(backend, mps, W_opt, W_phys, sweeps, krylov_dim, fixed, ortho_weight)
+    return _dmrg_phase_mpo!(backend, mps, W_opt, W_phys, sweeps, krylov_dim, fixed, ortho_weight,
+                            history)
 end
 
 # Refresh the right canonical form after FP32 -> FP64 conversion.
@@ -445,10 +483,23 @@ function _resolve_dmrg_backend(device)
     return isnothing(ext) ? _DMRGCPU() : ext.gpu_backend()
 end
 
+function _dmrg_diagnostics(sweeps_fp32, sweeps_fp64, nstates, batch)
+    dims = (sweeps_fp32 + sweeps_fp64, nstates, batch)
+    return (; sweep_energies=Array{Float64}(undef, dims),
+            max_discarded_weights=Array{Float64}(undef, dims),
+            sweep_precisions=vcat(fill(Float32, sweeps_fp32), fill(Float64, sweeps_fp64)))
+end
+
+function _dmrg_history(diagnostics, sweeps, state, points)
+    isnothing(diagnostics) && return nothing
+    return (; energies=view(diagnostics.sweep_energies, sweeps, state, points),
+            weights=view(diagnostics.max_discarded_weights, sweeps, state, points))
+end
+
 """
     batched_dmrg(mpos::AbstractVector{<:DenseMPO}; chi=32, device=:cpu,
                  sweeps_fp32=2, sweeps_fp64=2, krylov_dim=8, seed=42,
-                 batch_size=nothing, return_tensors=true, nstates=1,
+                 batch_size=nothing, return_tensors=true, return_diagnostics=false, nstates=1,
                  ortho_weight=20.0, penalty_mpos=nothing)
 
 Model-agnostic batched two-site finite DMRG over an arbitrary batch of `DenseMPO`
@@ -459,12 +510,24 @@ If `penalty_mpos` is supplied (same length as `mpos`), sweeps minimize `mpos[k] 
 while final reported `energies` are always re-evaluated with the physical `mpos[k]`.
 For `nstates > 1`, successive excited states are found via rank-one overlap penalties
 `ortho_weight * |ψ_k⟩⟨ψ_k|`.
+
+Set `return_diagnostics=true` to add a `diagnostics` field with:
+
+- `sweep_energies`: normalized physical energies at the end of each complete
+  left-to-right and right-to-left sweep, excluding optimization penalties.
+- `max_discarded_weights`: maximum relative squared singular-value weight
+  discarded at any bond in either direction of each sweep.
+- `sweep_precisions`: one `Float32` or `Float64` type per sweep, in execution order.
+
+Both numerical histories are host `Array{Float64,3}`s indexed by
+`(sweep, candidate state, batch point)`. They include both precision phases
+and are available independently of `return_tensors`.
 """
 function batched_dmrg(mpos::AbstractVector{<:DenseMPO}; chi::Integer=32,
                       device=:cpu, sweeps_fp32::Integer=2, sweeps_fp64::Integer=2,
                       krylov_dim::Integer=8, seed::Integer=42,
                       batch_size::Union{Nothing,Integer}=nothing,
-                      return_tensors::Bool=true, nstates::Integer=1,
+                      return_tensors::Bool=true, return_diagnostics::Bool=false, nstates::Integer=1,
                       ortho_weight::Real=20.0,
                       penalty_mpos::Union{Nothing,AbstractVector{<:DenseMPO}}=nothing)
     batch = length(mpos)
@@ -495,6 +558,9 @@ function batched_dmrg(mpos::AbstractVector{<:DenseMPO}; chi::Integer=32,
     rng = MersenneTwister(seed)
     tensors = return_tensors ? [_dmrg_allocate_mps(final_type, bonds, sdims, batch) for _ in 1:nstates] : nothing
     overlaps = nstates > 1 ? zeros(Float64, nstates, nstates, batch) : nothing
+    diagnostics = return_diagnostics ? _dmrg_diagnostics(sweeps_fp32, sweeps_fp64, nstates, batch) : nothing
+    low_sweeps = 1:sweeps_fp32
+    high_sweeps = (sweeps_fp32 + 1):(sweeps_fp32 + sweeps_fp64)
     time_fp32 = time_fp64 = 0.0
 
     for first_index in 1:chunk_size:batch
@@ -518,7 +584,8 @@ function batched_dmrg(mpos::AbstractVector{<:DenseMPO}; chi::Integer=32,
                 time_fp32 += @elapsed begin
                     fixed_low = final_type === high_t ? map(state -> [low_t.(A) for A in state], fixed) : fixed
                     energy = _dmrg_phase_mpo!(backend, mps, W_opt_low, W_phys_low,
-                                              Int(sweeps_fp32), Int(krylov_dim), fixed_low, weight)
+                                              Int(sweeps_fp32), Int(krylov_dim), fixed_low, weight,
+                                              _dmrg_history(diagnostics, low_sweeps, m, indices))
                     _dmrg_sync(backend)
                 end
             end
@@ -528,7 +595,8 @@ function batched_dmrg(mpos::AbstractVector{<:DenseMPO}; chi::Integer=32,
                         mps = _dmrg_recanonicalize!(backend, [high_t.(A) for A in mps])
                     end
                     energy = _dmrg_phase_mpo!(backend, mps, W_opt_high, W_phys_high,
-                                              Int(sweeps_fp64), Int(krylov_dim), fixed, weight)
+                                              Int(sweeps_fp64), Int(krylov_dim), fixed, weight,
+                                              _dmrg_history(diagnostics, high_sweeps, m, indices))
                     _dmrg_sync(backend)
                 end
             end
@@ -551,15 +619,21 @@ function batched_dmrg(mpos::AbstractVector{<:DenseMPO}; chi::Integer=32,
         end
     end
 
-    if nstates == 1
-        return (; energies=vec(energies), tensors=isnothing(tensors) ? nothing : only(tensors), time_fp32, time_fp64)
+    return _dmrg_batch_result(energies, tensors, time_fp32, time_fp64, overlaps, diagnostics)
+end
+
+function _dmrg_batch_result(energies, tensors, time_fp32, time_fp64, overlaps, diagnostics)
+    result = if isnothing(overlaps)
+        (; energies=vec(energies), tensors=isnothing(tensors) ? nothing : only(tensors), time_fp32, time_fp64)
+    else
+        (; energies, tensors, time_fp32, time_fp64, overlaps)
     end
-    return (; energies, tensors, time_fp32, time_fp64, overlaps)
+    return isnothing(diagnostics) ? result : (; result..., diagnostics)
 end
 
 """
     solve_dmrg(mpo::DenseMPO; chi=32, device=:cpu, sweeps_fp32=2, sweeps_fp64=2,
-               krylov_dim=8, seed=42, return_tensors=true, nstates=1,
+               krylov_dim=8, seed=42, return_tensors=true, return_diagnostics=false, nstates=1,
                ortho_weight=20.0, penalty_mpo=nothing)
 
 Single-Hamiltonian convenience wrapper around `batched_dmrg` (does not collide with
@@ -567,20 +641,23 @@ Single-Hamiltonian convenience wrapper around `batched_dmrg` (does not collide w
 Device selection follows [`batched_dmrg`](@ref) with a batch of one Hamiltonian.
 For `nstates == 1`, returns `(; energy, tensors, time_fp32, time_fp64)` where `tensors[i]`
 has shape `(left, phys, right)`. For `nstates > 1`, returns `(; energies, tensors, overlaps, time_fp32, time_fp64)`.
+With `return_diagnostics=true`, the histories retain a batch dimension of length one.
 """
 function solve_dmrg(mpo::DenseMPO; penalty_mpo::Union{Nothing,DenseMPO}=nothing,
                     nstates::Integer=1, return_tensors::Bool=true, kwargs...)
     pm = isnothing(penalty_mpo) ? nothing : [penalty_mpo]
     res = batched_dmrg([mpo]; penalty_mpos=pm, nstates=nstates,
                        return_tensors=return_tensors, kwargs...)
-    if nstates == 1
+    result = if nstates == 1
         ts = isnothing(res.tensors) ? nothing : [copy(view(A, :, :, :, 1)) for A in res.tensors]
-        return (; energy=res.energies[1], tensors=ts, time_fp32=res.time_fp32, time_fp64=res.time_fp64)
+        (; energy=res.energies[1], tensors=ts, time_fp32=res.time_fp32, time_fp64=res.time_fp64)
+    else
+        ts = isnothing(res.tensors) ? nothing :
+             [[copy(view(A, :, :, :, 1)) for A in st] for st in res.tensors]
+        (; energies=vec(res.energies), tensors=ts, overlaps=copy(view(res.overlaps, :, :, 1)),
+         time_fp32=res.time_fp32, time_fp64=res.time_fp64)
     end
-    ts = isnothing(res.tensors) ? nothing :
-         [[copy(view(A, :, :, :, 1)) for A in st] for st in res.tensors]
-    return (; energies=vec(res.energies), tensors=ts, overlaps=copy(view(res.overlaps, :, :, 1)),
-            time_fp32=res.time_fp32, time_fp64=res.time_fp64)
+    return hasproperty(res, :diagnostics) ? (; result..., res.diagnostics) : result
 end
 
 """Single-MPO convenience overload of `batched_dmrg` (delegates to `solve_dmrg`)."""
@@ -589,17 +666,18 @@ batched_dmrg(mpo::DenseMPO; kwargs...) = solve_dmrg(mpo; kwargs...)
 """
     batched_dmrg(L, s_vals; delta=-2.0, chi=32, device=:cpu, sweeps_fp32=2,
                  sweeps_fp64=2, krylov_dim=8, seed=42, batch_size=nothing,
-                 return_tensors=true, xbias=0.0, zpenalty=0.0, initial=:random,
+                 return_tensors=true, return_diagnostics=false, xbias=0.0, zpenalty=0.0, initial=:random,
                  nstates=1, ortho_weight=20.0)
 
 Convenience overload of `batched_dmrg` for the open-boundary alternating SSH-XXZ chain
 `exp(-delta)*(XX + YY) + exp(delta)*ZZ` with odd bond weight `1 - s` and even weight `s`.
-Device selection follows the `DenseMPO` overload.
+Device selection and optional diagnostics follow the `DenseMPO` overload.
 """
 function batched_dmrg(L::Integer, s_vals; delta::Real=-2.0, chi::Integer=32,
                       device=:cpu, sweeps_fp32::Integer=2, sweeps_fp64::Integer=2,
                       krylov_dim::Integer=8, seed::Integer=42, batch_size::Union{Nothing,Integer}=nothing,
-                      return_tensors::Bool=true, xbias::Real=0.0, zpenalty::Real=0.0, initial::Symbol=:random,
+                      return_tensors::Bool=true, return_diagnostics::Bool=false,
+                      xbias::Real=0.0, zpenalty::Real=0.0, initial::Symbol=:random,
                       nstates::Integer=1, ortho_weight::Real=20.0)
     (L >= 8 * sizeof(Int) - 1 || nstates <= 1 << L) || throw(ArgumentError("invalid state count"))
     _validate_dmrg_args(L, chi, krylov_dim, sweeps_fp32, sweeps_fp64,
@@ -618,6 +696,9 @@ function batched_dmrg(L::Integer, s_vals; delta::Real=-2.0, chi::Integer=32,
     backend = _resolve_dmrg_backend(device)
     tensors = return_tensors ? [_dmrg_allocate_mps(final_type, bonds, batch) for _ in 1:nstates] : nothing
     overlaps = nstates > 1 ? zeros(Float64, nstates, nstates, batch) : nothing
+    diagnostics = return_diagnostics ? _dmrg_diagnostics(sweeps_fp32, sweeps_fp64, nstates, batch) : nothing
+    low_sweeps = 1:sweeps_fp32
+    high_sweeps = (sweeps_fp32 + 1):(sweeps_fp32 + sweeps_fp64)
     time_fp32 = time_fp64 = 0.0
     for first_index in 1:chunk_size:batch
         indices = first_index:min(first_index + chunk_size - 1, batch)
@@ -633,7 +714,8 @@ function batched_dmrg(L::Integer, s_vals; delta::Real=-2.0, chi::Integer=32,
                 time_fp32 += @elapsed begin
                     fixed32 = final_type === Float64 ? map(state -> [Float32.(A) for A in state], fixed) : fixed
                     energy = _dmrg_phase!(backend, mps, chunk, delta64, Int(sweeps_fp32), Int(krylov_dim),
-                                          xbias, zpenalty, fixed32, weight)
+                                          xbias, zpenalty, fixed32, weight,
+                                          _dmrg_history(diagnostics, low_sweeps, m, indices))
                     _dmrg_sync(backend)
                 end
             end
@@ -643,7 +725,8 @@ function batched_dmrg(L::Integer, s_vals; delta::Real=-2.0, chi::Integer=32,
                         mps = _dmrg_recanonicalize!(backend, [Float64.(A) for A in mps])
                     end
                     energy = _dmrg_phase!(backend, mps, chunk, delta64, Int(sweeps_fp64), Int(krylov_dim),
-                                          xbias, zpenalty, fixed, weight)
+                                          xbias, zpenalty, fixed, weight,
+                                          _dmrg_history(diagnostics, high_sweeps, m, indices))
                     _dmrg_sync(backend)
                 end
             end
@@ -665,8 +748,5 @@ function batched_dmrg(L::Integer, s_vals; delta::Real=-2.0, chi::Integer=32,
             end
         end
     end
-    if nstates == 1
-        return (; energies=vec(energies), tensors=isnothing(tensors) ? nothing : only(tensors), time_fp32, time_fp64)
-    end
-    return (; energies, tensors, time_fp32, time_fp64, overlaps)
+    return _dmrg_batch_result(energies, tensors, time_fp32, time_fp64, overlaps, diagnostics)
 end

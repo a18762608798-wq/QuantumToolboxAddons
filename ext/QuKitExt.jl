@@ -56,7 +56,7 @@ end
                  max_bond_dim=512, kwargs...)
 
 Run model-agnostic CPU/CUDA GPU `batched_dmrg` directly on a batch of `QuKitCore.PauliSum` Hamiltonians.
-Device selection follows the `DenseMPO` overload.
+Device selection and optional diagnostics follow the `DenseMPO` overload.
 """
 function batched_dmrg(hs::AbstractVector{<:PauliSum};
                       penalty_terms::Union{Nothing,AbstractVector{<:PauliSum}}=nothing,
@@ -71,7 +71,7 @@ end
     solve_dmrg(h::PauliSum; device=:cpu, penalty=nothing, max_bond_dim=512, kwargs...)
 
 Run model-agnostic CPU/CUDA GPU `solve_dmrg` directly on a single `QuKitCore.PauliSum`.
-Device selection follows the `DenseMPO` overload with a batch of one Hamiltonian.
+Device selection and optional diagnostics follow the `DenseMPO` overload with a batch of one Hamiltonian.
 """
 function solve_dmrg(h::PauliSum; penalty::Union{Nothing,PauliSum}=nothing,
                     max_bond_dim::Integer=512, force_complex::Bool=false, kwargs...)

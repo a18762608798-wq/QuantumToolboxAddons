@@ -72,6 +72,18 @@ $P=Z_{\rm tot}^2-\bar X-R$，其 $P=-2$ 扇区对应 `z2=1, refl=1`。
 调用 `reduced_density_matrix(psi, keep_sites)` 可直接处理全态矢量，
 输出按 `keep_sites` 的顺序排列，第一个保留格点为最高位。
 
+## DMRG 收敛诊断
+
+`batched_dmrg` 和 `solve_dmrg` 在 CPU 和 CUDA 上均支持 `return_diagnostics=true`。
+开启后，返回值的 `diagnostics` 字段包含以下数据：
+
+- `sweep_energies` 记录每次完整往返扫描后的归一化物理能量，排除优化时加入的惩罚项。
+- `max_discarded_weights` 记录同一扫内两次扫描方向上所有截断的最大丢弃权重。单次权重是舍弃的奇异值平方和除以全部奇异值平方和。
+- `sweep_precisions` 按扫描次序记录 `Float32` 或 `Float64`。
+
+两个数值数组的轴顺序都是 `(扫次, 候选态, 参数点)`。单态求解和单点求解也保留对应的长度为 1 的轴。
+诊断默认关闭，可与 `return_tensors=false` 一起使用。
+
 ## 设备选择
 
 `sector_map`、`project_operator`、`low_energy`、`batched_eigen`、`batched_ed`、

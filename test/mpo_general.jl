@@ -114,6 +114,7 @@ end
     hs = [0.3, 1.0, 1.8]
     mpos_tfim = [pauli_mpo(L, _tfim_terms(L; J=1.0, h=h)) for h in hs]
     res_tfim = batched_dmrg(mpos_tfim; chi=16, device=dev, sweeps_fp32=2, sweeps_fp64=4, krylov_dim=10, seed=17)
+    @test keys(res_tfim) == (:energies, :tensors, :time_fp32, :time_fp64)
     for (k, h) in enumerate(hs)
         exact = ising_ground_energy(L; J=1.0, field=h)
         @test abs(res_tfim.energies[k] - exact) < 1e-10
@@ -127,7 +128,15 @@ end
     mpos_dm = [pauli_mpo(L_dm, _chiral_dm_terms(L_dm; D=d, hy=0.25, hz=0.15)) for d in ds]
     @test all(m -> eltype(m) === ComplexF64, mpos_dm)
     res_dm = batched_dmrg(mpos_dm; chi=16, device=dev, sweeps_fp32=2, sweeps_fp64=6,
-                          krylov_dim=12, nstates=2, ortho_weight=40.0, seed=29)
+                          krylov_dim=12, nstates=2, ortho_weight=40.0, seed=29,
+                          return_diagnostics=true)
+    dm_history = res_dm.diagnostics
+    @test dm_history.sweep_energies isa Array{Float64,3}
+    @test dm_history.max_discarded_weights isa Array{Float64,3}
+    @test size(dm_history.sweep_energies) == size(dm_history.max_discarded_weights) == (8, 2, 2)
+    @test dm_history.sweep_precisions == [fill(Float32, 2); fill(Float64, 6)]
+    @test dm_history.sweep_energies[end, :, :] ≈ res_dm.energies atol=1e-11 rtol=0
+    @test all(weight -> 0 <= weight <= 1, dm_history.max_discarded_weights)
     for (k, d) in enumerate(ds)
         evals = eigvals(Hermitian(dense_matrix(mpos_dm[k])))
         @test abs(res_dm.energies[1, k] - evals[1]) < 1e-9
@@ -143,10 +152,14 @@ end
     mpo_s1 = _spin1_heisenberg_mpo(5; J=1.0, D=0.3)
     H_s1 = dense_matrix(mpo_s1)
     evals_s1 = eigvals(Hermitian(H_s1))
-    res_s1 = solve_dmrg(mpo_s1; chi=27, device=dev, sweeps_fp32=2, sweeps_fp64=6, krylov_dim=12, nstates=2, ortho_weight=30.0, seed=31)
+    res_s1 = solve_dmrg(mpo_s1; chi=27, device=dev, sweeps_fp32=2, sweeps_fp64=6,
+                        krylov_dim=12, nstates=2, ortho_weight=30.0, seed=31,
+                        return_diagnostics=true)
     @test abs(res_s1.energies[1] - evals_s1[1]) < 1e-9
     @test abs(res_s1.energies[2] - evals_s1[2]) < 1e-8
     @test res_s1.overlaps[1, 2] < 1e-7
+    @test size(res_s1.diagnostics.sweep_energies) == (8, 2, 1)
+    @test res_s1.diagnostics.sweep_energies[end, :, 1] ≈ res_s1.energies atol=1e-11 rtol=0
 
     # 4. Penalty MPO excluded from returned physical energy
     m_phys = to_mpo(XXZChain(6, 0.4; delta=-1.5))
@@ -164,6 +177,52 @@ end
     res_pen = solve_dmrg(m_phys; penalty_mpo=m_pen, chi=16, device=dev, sweeps_fp32=2, sweeps_fp64=6, seed=41)
     ed_sz0 = low_energy(XXZChain(6, 0.4; delta=-1.5); down=3, nev=1).energies[1]
     @test abs(res_pen.energy - ed_sz0) < 1e-10
+    @test keys(res_pen) == (:energy, :tensors, :time_fp32, :time_fp64)
+end
+
+@testset "Batched DMRG sweep diagnostics ($(_MPO_TEST_DEVICE))" begin
+    dev = _MPO_TEST_DEVICE
+
+    # For XX + YY + h ZI, the ground state lies in the |01⟩, |10⟩ block.
+    # Its Schmidt weights are (1 ± h/hypot(h, 2))/2. Keeping one leaves |10⟩.
+    fields = [0.75, 1.5]
+    mpos = [pauli_mpo(2, [("XX", 1.0), ("YY", 1.0), ("ZI", h)]) for h in fields]
+    penalty = pauli_mpo(2, [("II", 3.0)])
+    settings = (; chi=1, device=dev, sweeps_fp32=1, sweeps_fp64=2, krylov_dim=4,
+                batch_size=1, return_tensors=false, penalty_mpos=fill(penalty, 2))
+    result = batched_dmrg(mpos; settings..., return_diagnostics=true)
+    previous = batched_dmrg(mpos; settings..., return_diagnostics=false)
+    history = result.diagnostics
+    expected_discarded = (1 .- fields ./ hypot.(fields, 2)) ./ 2
+
+    @test keys(previous) == (:energies, :tensors, :time_fp32, :time_fp64)
+    @test result.tensors === previous.tensors === nothing
+    @test result.energies ≈ previous.energies atol=1e-11 rtol=0
+    @test size(history.sweep_energies) == size(history.max_discarded_weights) == (3, 1, 2)
+    @test history.sweep_precisions == [Float32, Float64, Float64]
+    for sweep in 1:3
+        @test history.sweep_energies[sweep, 1, :] ≈ -fields atol=2e-5 rtol=0
+        @test history.max_discarded_weights[sweep, 1, :] ≈ expected_discarded atol=2e-5 rtol=0
+    end
+    @test history.sweep_energies[end, 1, :] ≈ result.energies atol=1e-11 rtol=0
+
+    single = batched_dmrg(first(mpos); chi=2, device=dev, sweeps_fp32=1, sweeps_fp64=0,
+                          krylov_dim=4, return_diagnostics=true)
+    @test size(single.diagnostics.sweep_energies) == (1, 1, 1)
+    @test single.diagnostics.sweep_precisions == [Float32]
+    @test single.diagnostics.sweep_energies[1, 1, 1] ≈ single.energy atol=1e-6 rtol=0
+    @test single.energy ≈ -hypot(first(fields), 2) atol=2e-5 rtol=0
+    @test iszero(single.diagnostics.max_discarded_weights)
+
+    # On two sites the singlet has physical energy -3(1-s) and ⟨XX⟩ = -1.
+    params = [0.25, 0.5]
+    chain = batched_dmrg(2, params; chi=2, device=dev, delta=0.0, xbias=0.5,
+                         sweeps_fp32=0, sweeps_fp64=1, krylov_dim=4,
+                         return_diagnostics=true)
+    @test size(chain.diagnostics.sweep_energies) == (1, 1, 2)
+    @test chain.diagnostics.sweep_precisions == [Float64]
+    @test chain.diagnostics.sweep_energies[1, 1, :] ≈ -3 .* (1 .- params) atol=1e-11 rtol=0
+    @test chain.diagnostics.sweep_energies[1, 1, :] ≈ chain.energies atol=1e-11 rtol=0
 end
 
 @testset "Model-agnostic CSR ED on SpinSector & full space ($(_MPO_TEST_DEVICE))" begin
