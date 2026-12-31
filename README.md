@@ -84,6 +84,20 @@ $P=Z_{\rm tot}^2-\bar X-R$，其 $P=-2$ 扇区对应 `z2=1, refl=1`。
 两个数值数组的轴顺序都是 `(扫次, 候选态, 参数点)`。单态求解和单点求解也保留对应的长度为 1 的轴。
 诊断默认关闭，可与 `return_tensors=false` 一起使用。
 
+## 从已有 MPS 继续 DMRG
+
+把上一次求解返回的 `tensors` 传给 `initial_mps` 即可续算。省略 `chi` 时以输入的最大键维为上限，传入更大的 `chi` 则扩维后继续变分。输入 MPS 在进入第一轮扫描前保持原量子态，并在主机上完成右正交化和归一化。
+
+```julia
+first_pass = batched_dmrg(mpos; chi=16, return_diagnostics=true)
+points = [2]  # 由调用方选出的待补算点
+initial_mps = [view(A, :, :, :, points) for A in first_pass.tensors]
+refined = batched_dmrg(mpos[points]; initial_mps, chi=32,
+                       sweeps_fp32=0, sweeps_fp64=4, return_diagnostics=true)
+```
+
+`nstates > 1` 时，每个候选态都有一组张量，按相同的 `points` 分别切片，并在续算时传入相同的 `nstates`。单点的 `solve_dmrg` 可直接使用它返回的三维站点张量。CPU 和 CUDA 都支持续算，精度阶段仍由 `sweeps_fp32` 和 `sweeps_fp64` 指定。
+
 ## 设备选择
 
 `sector_map`、`project_operator`、`low_energy`、`batched_eigen`、`batched_ed`、

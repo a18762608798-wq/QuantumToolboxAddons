@@ -225,6 +225,58 @@ end
     @test chain.diagnostics.sweep_energies[1, 1, :] ≈ chain.energies atol=1e-11 rtol=0
 end
 
+@testset "DMRG continuation ($(_MPO_TEST_DEVICE))" begin
+    settings = (; device=_MPO_TEST_DEVICE, sweeps_fp32=0, sweeps_fp64=3, krylov_dim=16)
+    params = [0.2, 0.5, 0.8]
+    mpos = [to_mpo(XXZChain(6, s; delta=-0.7)) for s in params]
+    first_pass = batched_dmrg(mpos; settings..., chi=2)
+    saved = deepcopy(first_pass.tensors)
+    points = [3, 2]
+    initial_mps = [view(A, :, :, :, points) for A in first_pass.tensors]
+    refined = batched_dmrg(mpos[points]; settings..., initial_mps, chi=8, batch_size=1,
+                            return_diagnostics=true)
+    reference = [eigmin(Hermitian(dense_matrix(mpos[k]))) for k in points]
+    @test size(refined.tensors[3], 3) == 8
+    @test refined.energies ≈ reference atol=1e-10 rtol=0
+    @test all(refined.energies .< first_pass.energies[points] .- 1e-3)
+    @test refined.diagnostics.sweep_energies[end, 1, :] ≈ refined.energies
+    @test first_pass.tensors == saved
+
+    continued = batched_dmrg(6, params[points]; settings..., delta=-0.7, initial_mps,
+                              return_diagnostics=true)
+    @test size(continued.tensors[3], 3) == 2
+    @test continued.energies ≈ first_pass.energies[points] atol=2e-5 rtol=0
+    @test continued.diagnostics.sweep_precisions == fill(Float64, 3)
+    @test_throws ArgumentError batched_dmrg(mpos[points]; settings..., initial_mps, chi=1)
+    @test_throws DimensionMismatch batched_dmrg(mpos; settings..., initial_mps)
+
+    # A zero Hamiltonian leaves the normalized input unchanged even when the
+    # incoming MPS is complex, is not canonical, and needs new bond directions.
+    zero_mpo = scale_mpo(0, mpos[1])
+    start = [ComplexF64.(A[:, :, :, 1:1]) for A in first_pass.tensors]
+    start[3][:, 2, :, :] .*= 2im
+    psi = dmrg_dense_state(start, 1)
+    single_start = [dropdims(A; dims=4) for A in start]
+    larger = solve_dmrg(zero_mpo; settings..., initial_mps=single_start, chi=8)
+    psi_out = dmrg_dense_state([reshape(A, size(A)..., 1) for A in larger.tensors], 1)
+    @test norm(psi_out) ≈ 1 atol=1e-12
+    @test abs(dot(psi, psi_out)) / norm(psi) ≈ 1 atol=1e-12
+    @test all(A -> eltype(A) === ComplexF64, larger.tensors)
+    @test_throws ArgumentError solve_dmrg(zero_mpo; settings..., initial_mps=zero.(single_start))
+
+    # Each excited-state candidate uses its own starting tensors, with the
+    # overlap penalties rebuilt against the candidates from the new run.
+    mpo = pauli_mpo(4, _chiral_dm_terms(4))
+    expected = eigvals(Hermitian(dense_matrix(mpo)))[1:2]
+    options = (; settings..., nstates=2, ortho_weight=30.0)
+    low = solve_dmrg(mpo; options..., chi=2)
+    high = solve_dmrg(mpo; options..., chi=4, initial_mps=low.tensors, return_diagnostics=true)
+    @test high.energies ≈ expected atol=1e-10 rtol=0
+    @test high.overlaps[1, 2] < 1e-8
+    @test high.diagnostics.sweep_energies[end, :, 1] ≈ high.energies
+    @test_throws ArgumentError solve_dmrg(mpo; options..., initial_mps=low.tensors[1:1])
+end
+
 @testset "Model-agnostic CSR ED on SpinSector & full space ($(_MPO_TEST_DEVICE))" begin
     dev = _MPO_TEST_DEVICE
 

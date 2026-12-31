@@ -141,8 +141,6 @@ function _dmrg_bonds(site_dims::AbstractVector{<:Integer}, chi::Integer)
     return [min(left_cap[i], right_cap[i]) for i in 1:(L + 1)]
 end
 
-_dmrg_bonds(L::Integer, chi::Integer) = _dmrg_bonds(fill(2, Int(L)), chi)
-
 function _dmrg_allocate_mps(T, bonds, site_dims, batch)
     return [Array{T}(undef, bonds[i], site_dims[i], bonds[i + 1], batch) for i in eachindex(site_dims)]
 end
@@ -168,6 +166,75 @@ end
 
 _dmrg_initial_mps(backend, rng, ::Type{T}, bonds, batch) where {T} =
     _dmrg_initial_mps(backend, rng, T, bonds, fill(2, length(bonds) - 1), batch)
+
+function _dmrg_initial_states(initial_mps, site_dims, batch, nstates, chi)
+    if isnothing(initial_mps)
+        return nothing, isnothing(chi) ? 32 : Int(chi), false
+    end
+    states = nstates == 1 ? [initial_mps] : initial_mps
+    states isa AbstractVector && length(states) == nstates ||
+        throw(ArgumentError("initial_mps must supply one MPS batch per candidate state"))
+    max_bonds = ones(Int, length(site_dims) + 1)
+    is_complex = false
+    for state in states
+        state isa AbstractVector && length(state) == length(site_dims) ||
+            throw(DimensionMismatch("each initial MPS must supply one tensor per site"))
+        previous = 1
+        for (i, A) in enumerate(state)
+            A isa AbstractArray{<:Union{Real,Complex},4} ||
+                throw(ArgumentError("initial MPS tensor $i must have axes (left, physical, right, batch)"))
+            left, physical, right, points = size(A)
+            left == previous && right > 0 || throw(DimensionMismatch("invalid initial MPS bond at site $i"))
+            physical == site_dims[i] || throw(DimensionMismatch("initial MPS physical dimension mismatch at site $i"))
+            points == batch || throw(DimensionMismatch("initial MPS batch must have $batch points"))
+            max_bonds[i + 1] = max(max_bonds[i + 1], right)
+            previous = right
+            is_complex |= eltype(A) <: Complex
+        end
+        previous == 1 || throw(DimensionMismatch("initial MPS must have open boundaries"))
+    end
+    target_chi = isnothing(chi) ? maximum(max_bonds) : Int(chi)
+    all(max_bonds .<= _dmrg_bonds(site_dims, target_chi)) ||
+        throw(ArgumentError("target bond dimensions cannot be smaller than the initial MPS bonds"))
+    return states, target_chi, is_complex
+end
+
+function _dmrg_resume_mps(backend, ::Type{T}, bonds, site_dims, state, indices) where {T}
+    mps = _dmrg_allocate_mps(T, bonds, site_dims, length(indices))
+    for (i, source) in enumerate(state)
+        A = mps[i]
+        fill!(A, zero(T))
+        block = view(A, 1:size(source, 1), :, 1:size(source, 3), :)
+        block .= Array(view(source, :, :, :, indices))
+        all(isfinite, block) || throw(ArgumentError("initial MPS tensor $i contains non-finite values"))
+    end
+    for k in eachindex(indices)
+        # Zero padding preserves the state. Right-to-left QR completes the added
+        # basis directions and absorbs each gauge factor into the previous site.
+        for i in length(mps):-1:2
+            left, physical, right, _ = size(mps[i])
+            A = reshape(view(mps[i], :, :, :, k), left, physical * right)
+            factor = qr(adjoint(A))
+            A .= adjoint(factor.Q * Matrix{T}(I, physical * right, left))
+            previous = reshape(view(mps[i - 1], :, :, :, k), :, left)
+            previous .= previous * adjoint(factor.R)
+        end
+        center = view(mps[1], :, :, :, k)
+        nrm = norm(center)
+        isfinite(nrm) && nrm > 0 || throw(ArgumentError("invalid initial MPS norm at batch point $(indices[k])"))
+        center ./= nrm
+    end
+    return [_dmrg_upload(backend, A) for A in mps]
+end
+
+function _dmrg_add_batch_axis(state)
+    state isa AbstractVector || throw(ArgumentError("initial_mps must be a vector of site tensors"))
+    return map(state) do A
+        A isa AbstractArray{<:Union{Real,Complex},3} ||
+            throw(ArgumentError("initial MPS tensors must have axes (left, physical, right)"))
+        reshape(A, size(A)..., 1)
+    end
+end
 
 # Product of singlets on the stronger bonds (XXZChain helper).
 function _dmrg_dimers(backend, T, bonds, params)
@@ -497,10 +564,10 @@ function _dmrg_history(diagnostics, sweeps, state, points)
 end
 
 """
-    batched_dmrg(mpos::AbstractVector{<:DenseMPO}; chi=32, device=:cpu,
+    batched_dmrg(mpos::AbstractVector{<:DenseMPO}; chi=nothing, device=:cpu,
                  sweeps_fp32=2, sweeps_fp64=2, krylov_dim=8, seed=42,
                  batch_size=nothing, return_tensors=true, return_diagnostics=false, nstates=1,
-                 ortho_weight=20.0, penalty_mpos=nothing)
+                 ortho_weight=20.0, penalty_mpos=nothing, initial_mps=nothing)
 
 Model-agnostic batched two-site finite DMRG over an arbitrary batch of `DenseMPO`
 Hamiltonians (real or complex, arbitrary local physical dimensions) on CPU or CUDA GPU.
@@ -510,6 +577,15 @@ If `penalty_mpos` is supplied (same length as `mpos`), sweeps minimize `mpos[k] 
 while final reported `energies` are always re-evaluated with the physical `mpos[k]`.
 For `nstates > 1`, successive excited states are found via rank-one overlap penalties
 `ortho_weight * |ψ_k⟩⟨ψ_k|`.
+
+Pass a previous result's `tensors` as `initial_mps` to continue the sweeps. For one
+candidate this is a vector of `(left, physical, right, batch)` site tensors. For
+`nstates > 1` pass one such vector per candidate. The batch axis must match the
+Hamiltonians in order, including when continuing only a subset of the points.
+Omitting `chi` uses the largest input bond dimension for a restart, or 32 for a
+fresh solve. A larger `chi` expands the MPS without truncating the input state.
+The input tensors are copied, right-canonicalized and normalized on the host
+before the sweeps. Use `sweeps_fp32=0` to continue directly in FP64.
 
 Set `return_diagnostics=true` to add a `diagnostics` field with:
 
@@ -523,12 +599,12 @@ Both numerical histories are host `Array{Float64,3}`s indexed by
 `(sweep, candidate state, batch point)`. They include both precision phases
 and are available independently of `return_tensors`.
 """
-function batched_dmrg(mpos::AbstractVector{<:DenseMPO}; chi::Integer=32,
+function batched_dmrg(mpos::AbstractVector{<:DenseMPO}; chi::Union{Nothing,Integer}=nothing,
                       device=:cpu, sweeps_fp32::Integer=2, sweeps_fp64::Integer=2,
                       krylov_dim::Integer=8, seed::Integer=42,
                       batch_size::Union{Nothing,Integer}=nothing,
                       return_tensors::Bool=true, return_diagnostics::Bool=false, nstates::Integer=1,
-                      ortho_weight::Real=20.0,
+                      ortho_weight::Real=20.0, initial_mps=nothing,
                       penalty_mpos::Union{Nothing,AbstractVector{<:DenseMPO}}=nothing)
     batch = length(mpos)
     batch >= 1 || throw(ArgumentError("expected at least one DenseMPO"))
@@ -545,10 +621,11 @@ function batched_dmrg(mpos::AbstractVector{<:DenseMPO}; chi::Integer=32,
             throw(DimensionMismatch("penalty_mpos length $(length(penalty_mpos)) != mpos length $batch"))
         [mpos[k] + penalty_mpos[k] for k in 1:batch]
     end
+    starts, chi, complex_start = _dmrg_initial_states(initial_mps, sdims, batch, nstates, chi)
     _validate_dmrg_args(L, chi, krylov_dim, sweeps_fp32, sweeps_fp64,
                         batch_size, nstates, ortho_weight)
 
-    is_complex = any(m -> eltype(m) <: Complex, mpos) || any(m -> eltype(m) <: Complex, opt_mpos)
+    is_complex = complex_start || any(m -> eltype(m) <: Complex, mpos) || any(m -> eltype(m) <: Complex, opt_mpos)
     low_t, high_t, start_type, final_type = _dmrg_precision_types(is_complex, Int(sweeps_fp32), Int(sweeps_fp64))
 
     chunk_size = isnothing(batch_size) ? max(1, batch) : min(Int(batch_size), max(1, batch))
@@ -576,7 +653,8 @@ function batched_dmrg(mpos::AbstractVector{<:DenseMPO}; chi::Integer=32,
 
         fixed = ()
         for m in 1:nstates
-            mps = _dmrg_initial_mps(backend, rng, start_type, bonds, sdims, length(indices))
+            mps = isnothing(starts) ? _dmrg_initial_mps(backend, rng, start_type, bonds, sdims, length(indices)) :
+                  _dmrg_resume_mps(backend, start_type, bonds, sdims, starts[m], indices)
             weight = m == 1 ? 0.0 : Float64(ortho_weight)
             _dmrg_sync(backend)
             energy = nothing
@@ -632,22 +710,31 @@ function _dmrg_batch_result(energies, tensors, time_fp32, time_fp64, overlaps, d
 end
 
 """
-    solve_dmrg(mpo::DenseMPO; chi=32, device=:cpu, sweeps_fp32=2, sweeps_fp64=2,
+    solve_dmrg(mpo::DenseMPO; chi=nothing, device=:cpu, sweeps_fp32=2, sweeps_fp64=2,
                krylov_dim=8, seed=42, return_tensors=true, return_diagnostics=false, nstates=1,
-               ortho_weight=20.0, penalty_mpo=nothing)
+               ortho_weight=20.0, penalty_mpo=nothing, initial_mps=nothing)
 
 Single-Hamiltonian convenience wrapper around `batched_dmrg` (does not collide with
 `ITensorMPS.dmrg` when both packages are loaded).
 Device selection follows [`batched_dmrg`](@ref) with a batch of one Hamiltonian.
 For `nstates == 1`, returns `(; energy, tensors, time_fp32, time_fp64)` where `tensors[i]`
 has shape `(left, phys, right)`. For `nstates > 1`, returns `(; energies, tensors, overlaps, time_fp32, time_fp64)`.
+Pass `tensors` back as `initial_mps` in either case to continue the sweeps.
 With `return_diagnostics=true`, the histories retain a batch dimension of length one.
 """
 function solve_dmrg(mpo::DenseMPO; penalty_mpo::Union{Nothing,DenseMPO}=nothing,
-                    nstates::Integer=1, return_tensors::Bool=true, kwargs...)
+                    nstates::Integer=1, return_tensors::Bool=true, initial_mps=nothing, kwargs...)
     pm = isnothing(penalty_mpo) ? nothing : [penalty_mpo]
+    start = if isnothing(initial_mps)
+        nothing
+    elseif nstates == 1
+        _dmrg_add_batch_axis(initial_mps)
+    else
+        initial_mps isa AbstractVector || throw(ArgumentError("initial_mps must be a vector of candidate states"))
+        map(_dmrg_add_batch_axis, initial_mps)
+    end
     res = batched_dmrg([mpo]; penalty_mpos=pm, nstates=nstates,
-                       return_tensors=return_tensors, kwargs...)
+                       return_tensors=return_tensors, initial_mps=start, kwargs...)
     result = if nstates == 1
         ts = isnothing(res.tensors) ? nothing : [copy(view(A, :, :, :, 1)) for A in res.tensors]
         (; energy=res.energies[1], tensors=ts, time_fp32=res.time_fp32, time_fp64=res.time_fp64)
@@ -664,35 +751,37 @@ end
 batched_dmrg(mpo::DenseMPO; kwargs...) = solve_dmrg(mpo; kwargs...)
 
 """
-    batched_dmrg(L, s_vals; delta=-2.0, chi=32, device=:cpu, sweeps_fp32=2,
+    batched_dmrg(L, s_vals; delta=-2.0, chi=nothing, device=:cpu, sweeps_fp32=2,
                  sweeps_fp64=2, krylov_dim=8, seed=42, batch_size=nothing,
                  return_tensors=true, return_diagnostics=false, xbias=0.0, zpenalty=0.0, initial=:random,
-                 nstates=1, ortho_weight=20.0)
+                 nstates=1, ortho_weight=20.0, initial_mps=nothing)
 
 Convenience overload of `batched_dmrg` for the open-boundary alternating SSH-XXZ chain
 `exp(-delta)*(XX + YY) + exp(delta)*ZZ` with odd bond weight `1 - s` and even weight `s`.
-Device selection and optional diagnostics follow the `DenseMPO` overload.
+Device selection, optional diagnostics and `initial_mps` follow the `DenseMPO`
+overload. When `initial_mps` is supplied it takes precedence over `initial`.
 """
-function batched_dmrg(L::Integer, s_vals; delta::Real=-2.0, chi::Integer=32,
+function batched_dmrg(L::Integer, s_vals; delta::Real=-2.0, chi::Union{Nothing,Integer}=nothing,
                       device=:cpu, sweeps_fp32::Integer=2, sweeps_fp64::Integer=2,
                       krylov_dim::Integer=8, seed::Integer=42, batch_size::Union{Nothing,Integer}=nothing,
                       return_tensors::Bool=true, return_diagnostics::Bool=false,
                       xbias::Real=0.0, zpenalty::Real=0.0, initial::Symbol=:random,
-                      nstates::Integer=1, ortho_weight::Real=20.0)
+                      nstates::Integer=1, ortho_weight::Real=20.0, initial_mps=nothing)
     (L >= 8 * sizeof(Int) - 1 || nstates <= 1 << L) || throw(ArgumentError("invalid state count"))
+    params = collect(Float64, s_vals)
+    batch = length(params)
+    sdims = fill(2, max(0, Int(L)))
+    starts, chi, complex_start = _dmrg_initial_states(initial_mps, sdims, batch, nstates, chi)
     _validate_dmrg_args(L, chi, krylov_dim, sweeps_fp32, sweeps_fp64,
                         batch_size, nstates, ortho_weight)
     zpenalty >= 0 || throw(ArgumentError("zpenalty must be nonnegative"))
     initial in (:random, :dimers) || throw(ArgumentError("initial must be :random or :dimers"))
-    params = collect(Float64, s_vals)
     delta64 = Float64(delta)
-    batch = length(params)
     chunk_size = isnothing(batch_size) ? max(1, batch) : min(Int(batch_size), max(1, batch))
     energies = Matrix{Float64}(undef, nstates, batch)
     rng = MersenneTwister(seed)
-    start_type = sweeps_fp32 > 0 ? Float32 : Float64
-    final_type = sweeps_fp64 > 0 ? Float64 : Float32
-    bonds = _dmrg_bonds(Int(L), Int(chi))
+    low_t, high_t, start_type, final_type = _dmrg_precision_types(complex_start, Int(sweeps_fp32), Int(sweeps_fp64))
+    bonds = _dmrg_bonds(sdims, Int(chi))
     backend = _resolve_dmrg_backend(device)
     tensors = return_tensors ? [_dmrg_allocate_mps(final_type, bonds, batch) for _ in 1:nstates] : nothing
     overlaps = nstates > 1 ? zeros(Float64, nstates, nstates, batch) : nothing
@@ -705,14 +794,19 @@ function batched_dmrg(L::Integer, s_vals; delta::Real=-2.0, chi::Integer=32,
         chunk = view(params, indices)
         fixed = ()
         for m in 1:nstates
-            mps = m == 1 && initial === :dimers ? _dmrg_dimers(backend, start_type, bonds, chunk) :
-                  _dmrg_initial_mps(backend, rng, start_type, bonds, length(chunk))
+            mps = if !isnothing(starts)
+                _dmrg_resume_mps(backend, start_type, bonds, sdims, starts[m], indices)
+            elseif m == 1 && initial === :dimers
+                _dmrg_dimers(backend, start_type, bonds, chunk)
+            else
+                _dmrg_initial_mps(backend, rng, start_type, bonds, length(chunk))
+            end
             weight = m == 1 ? 0.0 : Float64(ortho_weight)
             _dmrg_sync(backend)
             energy = nothing
             if sweeps_fp32 > 0
                 time_fp32 += @elapsed begin
-                    fixed32 = final_type === Float64 ? map(state -> [Float32.(A) for A in state], fixed) : fixed
+                    fixed32 = final_type === high_t ? map(state -> [low_t.(A) for A in state], fixed) : fixed
                     energy = _dmrg_phase!(backend, mps, chunk, delta64, Int(sweeps_fp32), Int(krylov_dim),
                                           xbias, zpenalty, fixed32, weight,
                                           _dmrg_history(diagnostics, low_sweeps, m, indices))
@@ -721,8 +815,8 @@ function batched_dmrg(L::Integer, s_vals; delta::Real=-2.0, chi::Integer=32,
             end
             if sweeps_fp64 > 0
                 time_fp64 += @elapsed begin
-                    if start_type === Float32
-                        mps = _dmrg_recanonicalize!(backend, [Float64.(A) for A in mps])
+                    if start_type === low_t
+                        mps = _dmrg_recanonicalize!(backend, [high_t.(A) for A in mps])
                     end
                     energy = _dmrg_phase!(backend, mps, chunk, delta64, Int(sweeps_fp64), Int(krylov_dim),
                                           xbias, zpenalty, fixed, weight,
