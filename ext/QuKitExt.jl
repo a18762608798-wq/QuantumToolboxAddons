@@ -219,13 +219,13 @@ end
 
 """
     batched_ed(basis_ops::AbstractVector{<:PauliSum}, coeffs::AbstractMatrix{<:Number};
-               sector=nothing, device=:cpu, precision=Float64, batch_size=nothing,
+               sector=nothing, device=:cpu, precision=Float32, batch_size=nothing,
                vectors=true, nev=nothing)
 
 High-throughput batched dense ED directly from a basis of `QuKitCore.PauliSum`
 operators (optionally projected onto a `SpinSector` or `SymmetrySector`) and an
 `(M, B)` coefficient matrix, on CPU or CUDA GPU.
-The basis matrices are built on the CPU. Device selection for diagonalization
+The basis matrices are built on the CPU. Device and precision selection
 follows the dense overload of [`batched_ed`](@ref).
 """
 function batched_ed(
@@ -233,7 +233,7 @@ function batched_ed(
     coeffs::AbstractMatrix{<:Number};
     sector::Union{Nothing,SpinSector,SymmetrySector}=nothing,
     device=:cpu,
-    precision::Type{<:AbstractFloat}=Float64,
+    precision::Type{<:AbstractFloat}=Float32,
     batch_size::Union{Nothing,Integer}=nothing,
     vectors::Bool=true,
     nev::Union{Nothing,Integer}=nothing,

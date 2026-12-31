@@ -86,6 +86,10 @@ $P=Z_{\rm tot}^2-\bar X-R$，其 $P=-2$ 扇区对应 `z2=1, refl=1`。
 主机结果。QuKit 的 `batched_ed` 在 CPU 上构造稠密基矩阵，再按外层设置选择
 对角化设备。
 
+`batched_eigen` 和 `batched_ed`（含 QuKit 重载）在 CPU 和 CUDA 上均默认使用
+`precision=Float32`。需要双精度时，显式传入 `precision=Float64`。输入数据在
+计算前按所选精度转换，复数输入使用相应的 `ComplexF32` 或 `ComplexF64`。
+
 ## 测试与验证
 
 ```bash

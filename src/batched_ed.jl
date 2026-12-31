@@ -7,11 +7,6 @@ function _batched_ed_eltype(::Type{T}, ::Type{P}) where {T<:Number,P<:AbstractFl
     return T <: Complex ? Complex{P} : P
 end
 
-function _normalize_batch_eltype(::Type{T}) where {T<:Number}
-    T in (Float32, Float64, ComplexF32, ComplexF64) && return T
-    return T <: Complex ? ComplexF64 : Float64
-end
-
 function _batched_ed_gpu_chunk(N::Int, B::Int, ::Type{T}, batch_size) where {T}
     isnothing(batch_size) || return Int(min(batch_size, B))
     # Target ~128 MiB per GPU chunk so multiple work buffers fit comfortably in VRAM.
@@ -43,12 +38,15 @@ end
 
 """
     batched_eigen(H_batch::AbstractArray{<:Number,3};
-                  device=:cpu, batch_size=nothing, vectors=true, nev=nothing)
+                  device=:cpu, precision=Float32, batch_size=nothing, vectors=true, nev=nothing)
 
 Compute eigenvalues (and optionally eigenvectors) of a batch of `B` Hermitian /
 real-symmetric `N × N` matrices stored as an `(N, N, B)` array, on CPU (threaded
 LAPACK) or CUDA GPU (`cuSOLVER.syevBatched!` with automatic VRAM chunking).
 The default and `device=:auto` use the CPU. Select `device=:gpu` to use CUDA.
+
+The input is converted to the requested `precision` (`Float32` or `Float64`).
+Complex input uses the corresponding complex type.
 
 Only the lower triangle of each matrix is read. Set `nev` (`1 <= nev <= N`) to
 return only the `nev` lowest eigenpairs per batch item, reducing host memory and
@@ -60,6 +58,7 @@ Returns `(; values, vectors)` where `values` has shape `(nev, B)` (ascending) an
 function batched_eigen(
     H_batch::AbstractArray{<:Number,3};
     device=:cpu,
+    precision::Type{<:AbstractFloat}=Float32,
     batch_size::Union{Nothing,Integer}=nothing,
     vectors::Bool=true,
     nev::Union{Nothing,Integer}=nothing,
@@ -71,10 +70,11 @@ function batched_eigen(
     1 <= k_nev <= N || throw(ArgumentError("nev must satisfy 1 <= nev <= $N, got $k_nev"))
     isnothing(batch_size) || batch_size >= 1 || throw(ArgumentError("batch_size must be positive"))
 
-    T = _normalize_batch_eltype(eltype(H_batch))
+    T = _batched_ed_eltype(eltype(H_batch), precision)
     ext = _ed_backend(device)
     if isnothing(ext)
-        host = H_batch isa Array{T,3} ? H_batch : Array{T,3}(H_batch)
+        host = H_batch isa Array ? H_batch : Array(H_batch)
+        host = convert(Array{T,3}, host)
         return _batched_eigen_cpu(host, k_nev, vectors)
     end
     chunk = _batched_ed_gpu_chunk(N, B, T, batch_size)
@@ -83,7 +83,7 @@ end
 
 """
     batched_ed(basis_ops::AbstractVector{<:AbstractMatrix}, coeffs::AbstractMatrix{<:Number};
-               device=:cpu, precision=Float64, batch_size=nothing, vectors=true, nev=nothing)
+               device=:cpu, precision=Float32, batch_size=nothing, vectors=true, nev=nothing)
 
 Model-agnostic high-throughput batched exact diagonalization for any parametric
 family of Hermitian Hamiltonians expressed as a linear combination of `M` fixed
@@ -94,7 +94,7 @@ H^{(b)} = \\sum_{m=1}^{M} c_{m,b}\\, H_m, \\qquad b = 1, \\dots, B.
 ```
 
 `basis_ops` is a vector of `M` square `N × N` matrices; `coeffs` has shape `(M, B)`.
-Device selection follows [`batched_eigen`](@ref). On CUDA, the `M` basis matrices
+Device and precision selection follow [`batched_eigen`](@ref). On CUDA, the `M` basis matrices
 are uploaded once and each chunk of
 Hamiltonians is assembled directly on the GPU via a single GEMM and diagonalized
 with `cuSOLVER.syevBatched!`, transferring only the lowest `nev` eigenpairs back
@@ -107,7 +107,7 @@ function batched_ed(
     basis_ops::AbstractVector{<:AbstractMatrix},
     coeffs::AbstractMatrix{<:Number};
     device=:cpu,
-    precision::Type{<:AbstractFloat}=Float64,
+    precision::Type{<:AbstractFloat}=Float32,
     batch_size::Union{Nothing,Integer}=nothing,
     vectors::Bool=true,
     nev::Union{Nothing,Integer}=nothing,

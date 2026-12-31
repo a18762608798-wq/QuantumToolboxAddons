@@ -44,7 +44,7 @@ function dense(dims=(8, 16, 32, 64, 96, 128, 256), batches=(8, 32, 128, 512), ty
         coeffs = randn(rng, 4, B)
         for vectors in (true, false)
             compare("batched_eigen,$N,$B,$vectors,$T") do device
-                batched_eigen(H; device, vectors)
+                batched_eigen(H; device, precision=real(T), vectors)
             end
             compare("batched_ed,$N,$B,$vectors,$T") do device
                 batched_ed(ops, coeffs; device, precision=real(T), vectors)

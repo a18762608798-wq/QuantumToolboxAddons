@@ -59,11 +59,17 @@
             cpu = run(; device=:cpu)
             @test run() == cpu
             @test run(; device=:auto) == cpu
-            gpu = run(; device=:gpu, batch_size=8)
-            @test gpu.values ≈ cpu.values atol=1e-11
-            @test abs.(gpu.vectors) ≈ abs.(cpu.vectors) atol=1e-10
+            @test eltype(cpu.values) === Float32
+            cpu64 = run(; device=:cpu, precision=Float64)
+            gpu64 = run(; device=:gpu, precision=Float64, batch_size=8)
+            @test gpu64.values ≈ cpu64.values atol=1e-11
+            @test abs.(gpu64.vectors) ≈ abs.(cpu64.vectors) atol=1e-10
         end
         @test batched_eigen(CuArray(H); nev=2) == batched_eigen(H; nev=2, device=:cpu)
+        gpu_input = CuArray(H)
+        @test batched_eigen(gpu_input; device=:gpu, nev=2, batch_size=8).values ≈
+              batched_eigen(H; device=:gpu, precision=Float32, nev=2, batch_size=8).values
+        @test Array(gpu_input) == H
     end
 
     @testset "Batched DMRG" begin

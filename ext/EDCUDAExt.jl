@@ -71,7 +71,15 @@ function batched_eigen_gpu(H_batch::AbstractArray{<:Number,3}, ::Type{T},
     for first_idx in 1:chunk:B
         idx = first_idx:min(first_idx + chunk - 1, B)
         sub = view(H_batch, :, :, idx)
-        dH = sub isa CuArray{T,3} ? copy(sub) : CuArray{T,3}(sub)
+        dH = if sub isa CuArray{T,3}
+            copy(sub)
+        elseif sub isa CuArray
+            converted = CuArray{T,3}(undef, size(sub))
+            converted .= sub
+            converted
+        else
+            CuArray{T,3}(sub)
+        end
         w, v = _syev_batched_chunk!(dH, k_nev, vectors)
         vals[:, idx] .= w
         if vectors

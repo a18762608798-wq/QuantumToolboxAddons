@@ -433,6 +433,7 @@ end
             if cuda_available
                 coeffs = ones(1, 128)
                 cpu = batched_ed([h], coeffs; nev=2, device=:cpu)
+                @test eltype(cpu.values) === Float32
                 @test batched_ed([h], coeffs; nev=2) == cpu
                 @test batched_ed([h], coeffs; nev=2, device=:auto) == cpu
                 @test batched_ed([h], coeffs; nev=2, device=:gpu).values ≈ cpu.values
@@ -525,14 +526,15 @@ end
         h_x = PauliSum(["I"^(j - 1) * "X" * "I"^(6 - j) for j in 1:6], fill(-1.0, 6))
         h_vals = [0.2, 0.7, 1.0, 1.5]
         c_tfim = vcat(ones(1, length(h_vals)), reshape(h_vals, 1, :))
-        bed = batched_ed([h_zz, h_x], c_tfim; nev=2)
+        @test eltype(batched_ed([h_zz, h_x], c_tfim; nev=2).values) === Float32
+        bed = batched_ed([h_zz, h_x], c_tfim; nev=2, precision=Float64)
         for (k, hv) in enumerate(h_vals)
             @test abs(bed.values[1, k] - ising_ground_energy(6; J=1.0, field=hv)) < 1e-11
         end
         sec_j12 = symmetry_sector(8; down=4, z2=1, refl=1)
         h_nn = PauliSum(["I"^(j - 1) * ax * "I"^(7 - j) for j in 1:7 for ax in ("XX", "YY", "ZZ")], ones(21))
         h_nnn = PauliSum(["I"^(j - 1) * ax * "I" * ax * "I"^(6 - j) for j in 1:6 for ax in ("X", "Y", "Z")], ones(18))
-        bed_sec = batched_ed([h_nn, h_nnn], [1.0 1.0; 0.0 0.35]; sector=sec_j12, nev=2)
+        bed_sec = batched_ed([h_nn, h_nnn], [1.0 1.0; 0.0 0.35]; sector=sec_j12, nev=2, precision=Float64)
         @test bed_sec.values[:, 2] ≈ ed_j12_sym.energies atol=1e-10
     end
 end
